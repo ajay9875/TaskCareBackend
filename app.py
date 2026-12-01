@@ -591,7 +591,7 @@ def get_my_team():
 
 from sqlalchemy import distinct
 
-@app.route('/users/active', methods=['GET'])
+@app.route('/api/users/active', methods=['GET'])
 def get_active_users():
     try:
         # 1. Join User and TeamMember. 
