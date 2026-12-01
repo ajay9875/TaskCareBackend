@@ -589,6 +589,23 @@ def get_my_team():
 
     return jsonify({"status": "success", "teams": teams_data}), 200
 
+from sqlalchemy import exists
+
+@app.route('/users/active', methods=['GET'])
+def get_active_users():
+    # Get current user ID from session/cookie (adjust based on your auth setup)
+    # current_user_id = session.get('user_id') 
+    
+    # Query users who have at least one entry in the TeamMember table
+    active_users = db.session.query(User).filter(
+        exists().where(TeamMember.user_id == User.id)
+    ).all()
+
+    return jsonify({
+        "status": "success",
+        "users": [{"user_id": u.id, "name": u.name} for u in active_users]
+    }), 200
+
 from urllib.parse import quote  # add at top of file
 
 # --- Direct Message ---
