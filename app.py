@@ -589,23 +589,30 @@ def get_my_team():
 
     return jsonify({"status": "success", "teams": teams_data}), 200
 
-from sqlalchemy import exists
+from sqlalchemy import distinct
 
 @app.route('/users/active', methods=['GET'])
 def get_active_users():
-    # Get current user ID from session/cookie (adjust based on your auth setup)
-    # current_user_id = session.get('user_id') 
+    try:
+        # 1. Join User and TeamMember. 
+        # 2. distinct() ensures we don't get duplicate users if they are in multiple teams.
+        active_users = db.session.query(User).join(
+            TeamMember, User.id == TeamMember.user_id
+        ).distinct().all()
+
+        # 3. Format the response explicitly
+        users_list = [{"user_id": u.id, "name": u.name} for u in active_users]
+
+        return jsonify({
+            "status": "success",
+            "users": users_list
+        }), 200
+
+    except Exception as e:
+        # This will print the exact SQL error to your Flask terminal if it fails
+        print(f"ERROR fetching active users: {str(e)}")
+        return jsonify({"status": "error", "message": str(e)}), 500
     
-    # Query users who have at least one entry in the TeamMember table
-    active_users = db.session.query(User).filter(
-        exists().where(TeamMember.user_id == User.id)
-    ).all()
-
-    return jsonify({
-        "status": "success",
-        "users": [{"user_id": u.id, "name": u.name} for u in active_users]
-    }), 200
-
 from urllib.parse import quote  # add at top of file
 
 # --- Direct Message ---
