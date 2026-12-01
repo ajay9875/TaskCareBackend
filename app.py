@@ -1191,6 +1191,21 @@ def post_team_message(team_id):
             team_label = team.name if team else 'Team'
             is_dm = bool(team and team.is_direct)
 
+                        # 🚨 ADD THIS: Find the specific name to show in the header for DMs
+            if is_dm:
+                # Find the other member in this DM
+                other_member = TeamMember.query.filter(
+                    TeamMember.team_id == team_id, 
+                    TeamMember.user_id != sender_id
+                ).first()
+                
+                if other_member:
+                    other_user = User.query.get(other_member.user_id)
+                    # For the receiver, the title should be the SENDER's name
+                    # (Wait, if I receive a message, I want to see YOUR name).
+                    # But your payload sends "name": sender_name. That IS the sender's name.
+                    pass
+
             # DMs have no mentions; everyone gets a normal push
             mentioned = set() if is_dm else set(mention_ids)
             mention_recipients = [i for i in recipient_ids if i in mentioned]
@@ -1212,9 +1227,17 @@ def post_team_message(team_id):
             preview = build_push_preview(preview_src, limit=120)
             reply_mark = "↩️ " if reply_to_id else ""
 
-            payload = {"screen": "team-chat", "team_id": team_id,
-                       "message_id": msg.id, "dm": is_dm,
-                       "name": sender_name if is_dm else team_label}
+            # 🚨 REPLACE YOUR OLD PAYLOAD WITH THIS ONE 🚨
+            payload = {
+                "screen": "team-chat", 
+                "team_id": team_id,
+                "message_id": msg.id, 
+                "dm": is_dm,
+                # If it's a DM, the receiver wants to see the SENDER's name.
+                # If it's a group, they want to see the TEAM's name.
+                "name": sender_name if is_dm else team_label 
+            }
+            # 🚨 END OF REPLACEMENT 🚨
 
             if normal_tokens:
                 send_expo_push(
