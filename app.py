@@ -97,6 +97,9 @@ class Team(db.Model):
     created_by = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
     members = db.relationship('TeamMember', backref='team', lazy=True)
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    is_direct = db.Column(db.Boolean, nullable=False, default=False)
+    dm_key = db.Column(db.String(30), unique=True, nullable=True)
+
 
 class TeamMember(db.Model):
     __tablename__ = 'team_member'
@@ -105,6 +108,7 @@ class TeamMember(db.Model):
     user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
     role = db.Column(db.String(20), default='member') # 'admin' or 'member'
     joined_at = db.Column(db.DateTime, default=datetime.utcnow)
+    last_read_id = db.Column(db.Integer, nullable=False, default=0)
     __table_args__ = (db.UniqueConstraint('team_id', 'user_id', name='_team_user_uc'),)
 
 class TeamMessage(db.Model):
@@ -416,8 +420,9 @@ def _touch_last_seen():
         return
     try:
         u = User.query.get(uid)
-        if u:
-            u.last_seen = now_ist_naive()   # ← IST
+        now = now_ist_naive()
+        if u and (not u.last_seen or (now - u.last_seen).total_seconds() > 60):
+            u.last_seen = now
             db.session.commit()
     except Exception:
         db.session.rollback()
@@ -459,7 +464,8 @@ def superadmin_list_teams():
     if 'user_id' not in session or not session.get('super_admin_access'):
         return jsonify({"error": "Super Admin Access Required"}), 403
 
-    teams = Team.query.order_by(Team.id.desc()).all()
+    teams = Team.query.filter_by(is_direct=False).order_by(Team.id.desc()).all()
+
     out = []
     now = now_ist_naive()
     ONLINE_WINDOW = timedelta(minutes=15)
@@ -526,16 +532,10 @@ def superadmin_delete_team(team_id):
     if not team:
         return jsonify({"error": "Team not found"}), 404
 
+    # superadmin_delete_team
     try:
-        # Cascade: remove memberships, then the team itself.
-        TeamMember.query.filter_by(team_id=team.id).delete()
-        TeamMessage.query.filter_by(team_id=team.id).delete()
-        db.session.delete(team)
-        db.session.commit()
-        return jsonify({
-            "status": "success",
-            "message": f"Team #{team_id} deleted"
-        }), 200
+        _purge_team(team)
+        return jsonify({"status": "success", "message": f"Team #{team_id} deleted"}), 200
     except Exception as e:
         db.session.rollback()
         print(f"❌ Delete team failed: {e}")
@@ -560,7 +560,7 @@ def get_my_team():
 
     for membership in memberships:
         team = Team.query.get(membership.team_id)
-        if not team:
+        if not team or team.is_direct:
             continue
 
         members_data = []
@@ -590,6 +590,124 @@ def get_my_team():
     return jsonify({"status": "success", "teams": teams_data}), 200
 
 from urllib.parse import quote  # add at top of file
+
+# --- Direct Message ---
+def _group_team_count(uid):
+    return (db.session.query(TeamMember.id)
+            .join(Team, Team.id == TeamMember.team_id)
+            .filter(TeamMember.user_id == uid, Team.is_direct == False)
+            .count())
+
+from sqlalchemy.exc import IntegrityError
+
+def _share_a_team(a, b):
+    def group_ids(uid):
+        rows = (db.session.query(TeamMember.team_id)
+                .join(Team, Team.id == TeamMember.team_id)
+                .filter(TeamMember.user_id == uid, Team.is_direct == False).all())
+        return {r[0] for r in rows}
+    return bool(group_ids(a) & group_ids(b))
+
+
+@app.route('/api/dm/start', methods=['POST'])
+def dm_start():
+    uid = session.get('user_id')
+    if not uid:
+        return jsonify({"error": "Unauthorized"}), 401
+
+    data = request.get_json(silent=True) or {}
+    try:
+        other_id = int(data.get('user_id'))
+    except (TypeError, ValueError):
+        return jsonify({"error": "user_id is required"}), 400
+    if other_id == uid:
+        return jsonify({"error": "You can't message yourself"}), 400
+
+    other = User.query.get(other_id)
+    if not other:
+        return jsonify({"error": "User not found"}), 404
+
+    key = f"{min(uid, other_id)}_{max(uid, other_id)}"
+    team = Team.query.filter_by(dm_key=key).first()
+
+    if not team:
+        # Privacy: only allow DMs between people who share at least one team
+        if not _share_a_team(uid, other_id):
+            return jsonify({"error": "You can only message people in your teams"}), 403
+        try:
+            team = Team(name="Direct", created_by=uid, is_direct=True, dm_key=key)
+            db.session.add(team)
+            db.session.flush()
+            db.session.add(TeamMember(team_id=team.id, user_id=uid, role='member'))
+            db.session.add(TeamMember(team_id=team.id, user_id=other_id, role='member'))
+            db.session.commit()
+        except IntegrityError:           # the other person created it first
+            db.session.rollback()
+            team = Team.query.filter_by(dm_key=key).first()
+        except Exception as e:
+            db.session.rollback()
+            print(f"❌ DM start failed: {e}")
+            return jsonify({"error": "Could not start chat"}), 500
+
+    return jsonify({
+        "status": "success",
+        "team_id": team.id,
+        "other": {"id": other.id, "name": other.name},
+    }), 200
+
+
+@app.route('/api/dm/list', methods=['GET'])
+def dm_list():
+    uid = session.get('user_id')
+    if not uid:
+        return jsonify({"error": "Unauthorized"}), 401
+
+    rows = (db.session.query(Team, TeamMember)
+            .join(TeamMember, TeamMember.team_id == Team.id)
+            .filter(TeamMember.user_id == uid, Team.is_direct == True).all())
+
+    out = []
+    for team, mine in rows:
+        other_m = TeamMember.query.filter(
+            TeamMember.team_id == team.id, TeamMember.user_id != uid).first()
+        other = User.query.get(other_m.user_id) if other_m else None
+        if not other:
+            continue
+
+        last = (TeamMessage.query.filter_by(team_id=team.id)
+                .order_by(TeamMessage.id.desc()).first())
+        if not last:
+            continue          # hide empty chats, like WhatsApp
+
+        if last.deleted_at:
+            preview = "🚫 Message deleted"
+        elif last.body:
+            preview = last.body[:80]
+        else:
+            preview = _attachment_label(
+                (last.attachment_file or '').rsplit('.', 1)[-1].lower() in IMAGE_EXTS,
+                last.attachment_name or "File")
+
+        unread = TeamMessage.query.filter(
+            TeamMessage.team_id == team.id,
+            TeamMessage.id > (mine.last_read_id or 0),
+            TeamMessage.user_id != uid,
+            TeamMessage.deleted_at.is_(None),
+        ).count()
+
+        out.append({
+            "team_id": team.id,
+            "other": {"id": other.id, "name": other.name},
+            "last_message": preview,
+            "last_from_me": last.user_id == uid,
+            "last_at": _iso_utc(last.created_at),
+            "last_id": last.id,
+            "unread": unread,
+        })
+
+    out.sort(key=lambda x: x["last_id"], reverse=True)
+    return jsonify({"status": "success", "chats": out}), 200
+
 
 # ── TEAM CHAT ──────────────────────────────────────────────
 import re
@@ -732,6 +850,18 @@ def viewing_user_ids(team_id):
         TeamPresence.team_id == team_id, TeamPresence.last_seen >= cutoff
     ).all()
     return {r.user_id for r in rows}
+
+def _purge_team(team):
+    files = [f for (f,) in db.session.query(TeamMessage.attachment_file)
+             .filter(TeamMessage.team_id == team.id,
+                     TeamMessage.attachment_file.isnot(None)).all()]
+    TeamPresence.query.filter_by(team_id=team.id).delete()
+    TeamMessage.query.filter_by(team_id=team.id).delete()
+    TeamMember.query.filter_by(team_id=team.id).delete()
+    db.session.delete(team)
+    db.session.commit()
+    for f in files:          # only after the DB commit succeeds
+        _remove_chat_file(f)
 
 # ---------- serializer ----------
 def _serialize_messages(msgs):
@@ -898,6 +1028,16 @@ def get_team_messages(team_id):
 
     out = _serialize_messages(msgs)
 
+    # Mark as read (initial load and polling, not "load older")
+    if not before_id and msgs:
+        newest = msgs[-1].id
+        if newest > (membership.last_read_id or 0):
+            try:
+                membership.last_read_id = newest
+                db.session.commit()
+            except Exception:
+                db.session.rollback()
+
     # typing indicators
     now_ts = time.time()
     bucket = TEAM_TYPING_STATE.get(team_id, {})
@@ -1018,27 +1158,28 @@ def post_team_message(team_id):
             ).all()
 
             viewing = viewing_user_ids(team_id)
-            all_recipient_ids = [member.user_id for member in team_members]
+            all_recipient_ids = [m.user_id for m in team_members]
             recipient_ids = [i for i in all_recipient_ids if i not in viewing]
             skipped = [i for i in all_recipient_ids if i in viewing]
 
             sender_name = u.name if u else "A team member"
             team = Team.query.get(team_id)
             team_label = team.name if team else 'Team'
+            is_dm = bool(team and team.is_direct)
+
+            # DMs have no mentions; everyone gets a normal push
+            mentioned = set() if is_dm else set(mention_ids)
+            mention_recipients = [i for i in recipient_ids if i in mentioned]
+            normal_recipients = [i for i in recipient_ids if i not in mentioned]
 
             def tokens_for(ids):
                 if not ids:
                     return []
-                return [t.token for t in PushToken.query.filter(PushToken.user_id.in_(ids)).all()]
+                return [t.token for t in
+                        PushToken.query.filter(PushToken.user_id.in_(ids)).all()]
 
-            mentioned = set(mention_ids)
-            normal_tokens = tokens_for([i for i in recipient_ids if i not in mentioned])
-            mention_tokens = tokens_for([i for i in recipient_ids if i in mentioned])
-
-            print(f"[push] team={team_id} notify={recipient_ids} skipped_viewing={skipped} "
-                  f"normal={len(normal_tokens)} mention={len(mention_tokens)}")
-
-            payload = {"screen": "team-chat", "team_id": team_id, "message_id": msg.id}
+            normal_tokens = tokens_for(normal_recipients)
+            mention_tokens = tokens_for(mention_recipients)
 
             preview_src = body
             if attachment:
@@ -1047,11 +1188,16 @@ def post_team_message(team_id):
             preview = build_push_preview(preview_src, limit=120)
             reply_mark = "↩️ " if reply_to_id else ""
 
+            payload = {"screen": "team-chat", "team_id": team_id,
+                       "message_id": msg.id, "dm": is_dm,
+                       "name": sender_name if is_dm else team_label}
+
             if normal_tokens:
                 send_expo_push(
                     normal_tokens,
-                    title=team_label,
-                    body=f"{sender_name}: {reply_mark}{preview}",
+                    title=sender_name if is_dm else team_label,
+                    body=(f"{reply_mark}{preview}" if is_dm
+                          else f"{sender_name}: {reply_mark}{preview}"),
                     data_payload=payload,
                 )
             if mention_tokens:
@@ -1061,6 +1207,9 @@ def post_team_message(team_id):
                     body=f"{sender_name} mentioned you: {preview}",
                     data_payload=payload,
                 )
+
+            print(f"[push] team={team_id} notify={recipient_ids} skipped_viewing={skipped} "
+                  f"normal={len(normal_tokens)} mention={len(mention_tokens)}")
         except Exception as push_error:
             print(f"❌ Team chat push notification failed: {push_error}")
 
@@ -1230,7 +1379,7 @@ def rename_team():
 def _build_user_history_payload(target_user: User):
     """Shared history payload for both admin & team-admin views."""
     now = now_ist_naive()
-    ONLINE_WINDOW = timedelta(seconds=15)
+    ONLINE_WINDOW = timedelta(minutes=15)
 
     # ✅ LOGIC FIX: Check is_signed_in FIRST
     if target_user.is_signed_in is False:
@@ -1371,8 +1520,7 @@ def create_team():
         return jsonify({"error": "Unauthorized"}), 401
 
     # ✅ Enforce the 10-team limit
-    team_count = TeamMember.query.filter_by(user_id=session['user_id']).count()
-    if team_count >= MAX_TEAMS_PER_USER:
+    if _group_team_count(session['user_id']) >= MAX_TEAMS_PER_USER:
         return jsonify({"error": "You can only be in a maximum of 10 teams. Please contact admin."}), 403
 
     data = request.get_json()
@@ -1415,17 +1563,14 @@ def delete_my_team():
     if not team:
         return jsonify({"error": "Team not found"}), 404
 
+    # delete_my_team
     try:
-        TeamMember.query.filter_by(team_id=team.id).delete()
-        TeamMessage.query.filter_by(team_id=team.id).delete()
-        db.session.delete(team)
-        db.session.commit()
-        return jsonify({
-            "status": "success",
-            "message": f"Team '{team.name}' has been deleted",
-        }), 200
+        team_name = team.name
+        _purge_team(team)
+        return jsonify({"status": "success", "message": f"Team '{team_name}' has been deleted"}), 200
     except Exception as e:
         db.session.rollback()
+        print(f"❌ Delete team failed: {e}")
         return jsonify({"error": "Delete failed"}), 500
 
 @app.route('/api/teams/members/<int:member_id>', methods=['DELETE'])
@@ -1470,7 +1615,7 @@ def join_team():
         return jsonify({"error": "Team code is required"}), 400
 
     team = Team.query.filter_by(join_code=code).first()
-    if not team:
+    if not team or team.is_direct:
         return jsonify({"error": "Invalid team code"}), 404
 
     # Check if already in THIS specific team
@@ -1478,9 +1623,8 @@ def join_team():
     if existing:
         return jsonify({"error": "You are already in this team"}), 400
 
-    # ✅ Enforce the 10-team limit
-    team_count = TeamMember.query.filter_by(user_id=session['user_id']).count()
-    if team_count >= MAX_TEAMS_PER_USER:
+    # ✅ Enforce the 10-team limit (group teams only, DMs don't count)
+    if _group_team_count(session['user_id']) >= MAX_TEAMS_PER_USER:
         return jsonify({"error": "You can only be in a maximum of 10 teams. Please contact admin."}), 403
 
     try:
@@ -1759,13 +1903,6 @@ def superadmin_add_team_member(team_id):
     if existing:
         return jsonify({"error": "User is already a member of this team"}), 400
 
-    # Enforce the 10-team limit for the target user
-    count = TeamMember.query.filter_by(user_id=user_id).count()
-    if count >= MAX_TEAMS_PER_USER:
-        return jsonify({
-            "error": f"User is already in {MAX_TEAMS_PER_USER} teams"
-        }), 403
-
     try:
         db.session.add(TeamMember(team_id=team_id, user_id=user_id, role='member'))
         db.session.commit()
@@ -1953,105 +2090,6 @@ def admin_reset_user_password(user_id):
             "message": "Unable to reset password."
         }), 500
 
-"""@app.route('/api/admin/users/<int:user_id>/history', methods=['GET'])
-def admin_user_history(user_id):
-    if 'user_id' not in session:
-        return jsonify({"status": "error", "message": "Unauthorized"}), 401
-
-    current = User.query.get(session['user_id'])
-    if not _is_admin(current):
-        return jsonify({"status": "error", "message": "Forbidden"}), 403
-
-    target_user = User.query.get(user_id)
-    if not target_user:
-        return jsonify({"status": "error", "message": "User not found"}), 404
-
-    now = now_ist_naive()             # ← IST (naive)
-    ONLINE_WINDOW = timedelta(minutes=15)
-
-    if not target_user.last_seen:
-        status_state = "never"
-        status_label = "Not active yet"
-    else:
-        delta = now - target_user.last_seen
-        if delta <= ONLINE_WINDOW:
-            status_state = "online"
-            status_label = "Active now"
-        else:
-            status_state = "offline"
-            status_label = f"Last seen {_humanize(delta)} ago"
-
-    if target_user.is_signed_in is False and target_user.last_status_change:
-        if (now - target_user.last_status_change) <= ONLINE_WINDOW:
-            status_state = "offline"
-            status_label = f"Signed out · {_humanize(now - target_user.last_status_change)} ago"
-
-    today = datetime.now(IST).date()
-    existing_logs = StepLog.query.filter_by(user_id=target_user.id).all()
-    logs_dict = {l.date: l for l in existing_logs}
-    all_dates = sorted(logs_dict.keys(), reverse=True)
-
-    history_data = []
-    total_walking = 0
-    total_treadmill = 0
-
-    for target_date in all_dates:
-        row = logs_dict[target_date]
-        w = row.walking_steps or 0
-        t = row.treadmill_steps or 0
-        total_walking += w
-        total_treadmill += t
-        history_data.append({
-            "date": target_date.strftime('%d %b'),
-            "date_iso": target_date.isoformat(),
-            "date_full": target_date.strftime('%d %b %Y'),
-            "year": target_date.year,
-            "steps": w + t,
-            "walking_steps": w,
-            "treadmill_steps": t,
-            "target_steps": (
-                target_user.target_steps
-                if target_date == today
-                else (row.target_steps or 5000)
-            ),
-        })
-
-    combined = total_walking + total_treadmill
-
-    summary = {
-        "walking_steps":   format_metric(total_walking),
-        "treadmill_steps": format_metric(total_treadmill),
-        "walking_km":      format_metric(round(total_walking   * 0.000762, 2)),
-        "walking_cal":     format_metric(round(total_walking   * 0.04)),
-        "treadmill_km":    format_metric(round(total_treadmill * 0.000762, 2)),
-        "treadmill_cal":   format_metric(round(total_treadmill * 0.0575)),
-        "combined_steps":  format_metric(combined),
-        "combined_km":     format_metric(round(combined * 0.000762, 2)),
-        "combined_cal":    format_metric(
-            round(total_walking * 0.04) + round(total_treadmill * 0.0575)
-        ),
-        "days_tracked":    len(all_dates),
-    }
-
-    return jsonify({
-        "status": "success",
-        "server_now": now.isoformat() + "+05:30", # <--- ADD THIS
-        "user": {
-            "id": target_user.id,
-            "name": target_user.name,
-            "email": target_user.email,
-            # ✅ Match the list endpoint:
-            "last_seen": target_user.last_seen.isoformat() if target_user.last_seen else None,
-            "last_status_change": target_user.last_status_change.isoformat() if target_user.last_status_change else None,
-            "is_signed_in": bool(target_user.is_signed_in),
-            "target_steps": target_user.target_steps or 5000,
-            "status_state": status_state,
-            "status_label": status_label,
-        },
-        "history": history_data,
-        "summary": summary,
-    }), 200"""
-
 @app.route('/api/admin/users/<int:user_id>', methods=['DELETE'])
 def admin_delete_user(user_id):
     if 'user_id' not in session:
@@ -2073,8 +2111,24 @@ def admin_delete_user(user_id):
     if _is_admin(target):
         return jsonify({"status": "error", "message": "Cannot delete another admin"}), 400
 
+    # Block if they own a group team (transfer admin or delete the team first)
+    owned = Team.query.filter_by(created_by=target.id, is_direct=False).first()
+    if owned:
+        return jsonify({"status": "error",
+                        "message": f"User created team '{owned.name}'. Transfer or delete it first."}), 400
+
     try:
-        # Cascade: push tokens, step logs, sync events, todos
+        # Delete their DMs entirely
+        dm_teams = (Team.query
+                    .join(TeamMember, TeamMember.team_id == Team.id)
+                    .filter(TeamMember.user_id == target.id, Team.is_direct == True)
+                    .all())
+        for t in dm_teams:
+            _purge_team(t)
+
+        TeamPresence.query.filter_by(user_id=target.id).delete()
+        TeamMessage.query.filter_by(user_id=target.id).delete()
+        TeamMember.query.filter_by(user_id=target.id).delete()
         PushToken.query.filter_by(user_id=target.id).delete()
         StepLog.query.filter_by(user_id=target.id).delete()
         StepSyncEvent.query.filter_by(user_id=target.id).delete()
@@ -3350,19 +3404,25 @@ def api_verify_otp():
 # 3. Reset Password
 @app.route('/api/reset_password', methods=['POST'])
 def api_reset_password():
-    data = request.get_json()
-    email = data.get('email')
-    password = data.get('password')
+    data = request.get_json() or {}
+    email = (data.get('email') or '').strip().lower()
+    otp = (data.get('otp') or '').strip()
+    password = data.get('password') or ''
+
+    if len(password) < 6:
+        return jsonify({"status": "error", "message": "Password must be at least 6 characters"}), 400
 
     user = User.query.filter_by(email=email).first()
-    if user:
-        user.password = generate_password_hash(password)
-        user.otp = None # ✅ Clean up
-        user.otp_expiry = None
-        db.session.commit()
-        return jsonify({"status": "success", "message": "Password updated"}), 200
+    if (not user or not user.otp or not user.otp_expiry
+            or datetime.now() > user.otp_expiry
+            or not hmac.compare_digest(user.otp, otp)):
+        return jsonify({"status": "error", "message": "Invalid or expired OTP"}), 400
 
-    return jsonify({"status": "error", "message": "User not found"}), 404
+    user.password = generate_password_hash(password)
+    user.otp = None
+    user.otp_expiry = None
+    db.session.commit()
+    return jsonify({"status": "success", "message": "Password updated"}), 200
 
 # ======================
 # UPDATE TODO API
@@ -3406,36 +3466,6 @@ def api_update_todo(SNo):
         db.session.rollback()
         return jsonify({"status": "error", "message": str(e)}), 500
 
-# In your Flask app, e.g. app.py
-from sqlalchemy import func
-
-"""@app.route('/api/public/stats', methods=['GET'])
-def public_stats():
-    try:
-        # 1. Total Users
-        total_users = db.session.query(User).count()
-
-        # 2. Total Steps (Walking + Treadmill)
-        total_steps = db.session.query(
-            func.coalesce(func.sum(StepLog.walking_steps), 0) +
-            func.coalesce(func.sum(StepLog.treadmill_steps), 0)
-        ).scalar() or 0
-
-        # 3. Tasks Handled (Total tasks created, including deleted/completed)
-        tasks_handled = db.session.query(Todo).count()
-
-        return jsonify({
-            "status": "success",
-            "total_users": int(total_users),
-            "total_steps": int(total_steps),
-            "tasks_handled": int(tasks_handled),
-        }), 200
-
-    except Exception as e:
-        print(f"❌ Public stats error: {e}")
-        return jsonify({"status": "error", "error": str(e)}), 500
-"""
-
 from sqlalchemy import func # Ensure this is imported at the top of your app.py
 
 @app.route('/api/public/stats', methods=['GET'])
@@ -3450,7 +3480,7 @@ def public_stats():
         tasks_handled = db.session.query(Todo).count()
 
         # 2. New counts: Total Teams
-        total_teams = db.session.query(Team).count()
+        total_teams = db.session.query(Team).filter_by(is_direct=False).count()
 
         # 3. New counts: Total API Calls (from the AppStat table we created)
         stat = AppStat.query.filter_by(key='total_api_calls').first()
