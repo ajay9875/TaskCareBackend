@@ -1962,6 +1962,42 @@ def superadmin_add_team_member(team_id):
         print(f"❌ Add team member failed: {e}")
         return jsonify({"status": "error", "message": "Add failed"}), 500
 
+@app.route('/api/teams/leave', methods=['POST'])
+def leave_team():
+    uid = session.get('user_id')
+    if not uid:
+        return jsonify({"error": "Unauthorized"}), 401
+
+    data = request.get_json(silent=True) or {}
+    try:
+        team_id = int(data.get('team_id'))
+    except (TypeError, ValueError):
+        return jsonify({"error": "team_id is required"}), 400
+
+    membership = TeamMember.query.filter_by(user_id=uid, team_id=team_id).first()
+    if not membership:
+        return jsonify({"error": "You are not in this team"}), 404
+
+    team = Team.query.get(team_id)
+    if not team or team.is_direct:
+        return jsonify({"error": "This chat can't be left"}), 400
+
+    if membership.role == 'admin':
+        return jsonify({
+            "error": "Admins can't leave. Transfer the admin role or delete the team."
+        }), 403
+
+    try:
+        db.session.delete(membership)
+        TeamPresence.query.filter_by(team_id=team_id, user_id=uid).delete()
+        db.session.commit()
+        TEAM_TYPING_STATE.get(team_id, {}).pop(uid, None)
+        return jsonify({"status": "success", "message": f"You left {team.name}"}), 200
+    except Exception as e:
+        db.session.rollback()
+        print(f"❌ Leave team failed: {e}")
+        return jsonify({"error": "Could not leave the team"}), 500
+
 @app.route('/api/teams/transfer-admin', methods=['POST'])
 def team_transfer_admin():
     if 'user_id' not in session:
