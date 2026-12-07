@@ -220,6 +220,18 @@ def format_reel_duration(secs):
         return f"{hours:.1f}".rstrip('0').rstrip('.') + " hr"
     return format_compact_number(round(hours), decimals=1) + " hr"
 
+def format_reel_hours(secs):
+    secs = int(secs or 0)
+    h, rem = divmod(secs, 3600)
+    m = rem // 60
+    if h >= 100:
+        return format_compact_number(h, decimals=1) + " hr"
+    if h:
+        return f"{h}h {m}m"
+    if m:
+        return f"{m}m"
+    return f"{secs}s"
+
 @app.route('/api/reels/time', methods=['POST'])
 def add_reel_time():
     uid = session.get('user_id')
@@ -2546,8 +2558,10 @@ def get_performance():
             "walking_steps": w_steps,
             "treadmill_steps": t_steps,
             "target_steps": current_target,
+            # get_performance, per-day row
             "reel_seconds": reel_secs,
-            "reel_time": format_reel_duration(reel_secs),
+            "reel_hours": round(reel_secs / 3600, 2),
+            "reel_time": format_reel_hours(reel_secs),
         })
 
     combined = total_walking + total_treadmill
@@ -2563,7 +2577,8 @@ def get_performance():
         "combined_cal":    format_metric(round(total_walking * 0.04) + round(total_treadmill * 0.0575)),
         "days_tracked":    len(logs_dict),          # step days only, unchanged meaning
         "reel_seconds":    total_reel,
-        "reel_time":       format_reel_duration(total_reel),
+        "reel_hours":      round(total_reel / 3600, 2),
+        "reel_time":       format_reel_hours(total_reel),
     }
 
     return jsonify({"status": "success", "history": history_data, "summary": summary}), 200
@@ -3624,7 +3639,7 @@ def public_stats():
                 "tasks_handled": format_compact_number(tasks_handled),
                 "total_teams":   format_compact_number(total_teams),      # ✅ Added
                 "total_api_calls": format_compact_number(total_api_calls), # ✅ Added
-                "total_reel_time": format_reel_duration(total_reel_seconds),
+                "total_reel_time": format_reel_hours(total_reel_seconds),
             },
         }), 200
     except Exception as e:
@@ -3636,7 +3651,6 @@ def public_stats():
 # ======================
 # This function compiles the user's daily fitness stats and pending tasks into a beautifully formatted HTML email, and sends it to their registered email address. It handles both the case where the user has no step data for the day (showing 0 steps) and the case where they have pending tasks (listing them in a table). The email also includes a prominent button that deep-links back into the FitWisely app for maximum engagement.
 from datetime import timedelta
-
 
 def _dynamic_stat_font_px(formatted_value: str, base_px: int = 17, min_px: int = 12) -> int:
     """Scale font size down slightly when formatted numbers get long (e.g. 1,000,000+)."""
