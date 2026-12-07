@@ -100,6 +100,13 @@ class Team(db.Model):
     is_direct = db.Column(db.Boolean, nullable=False, default=False)
     dm_key = db.Column(db.String(30), unique=True, nullable=True)
 
+class ReelDaily(db.Model):
+    __tablename__ = 'reel_daily'
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False, index=True)
+    date = db.Column(db.Date, nullable=False)
+    seconds = db.Column(db.Integer, nullable=False, default=0)
+    __table_args__ = (db.UniqueConstraint('user_id', 'date', name='_reel_user_day_uc'),)
 
 class TeamMember(db.Model):
     __tablename__ = 'team_member'
@@ -201,6 +208,55 @@ class StepSyncEvent(db.Model):
     event_id = db.Column(db.String(80), unique=True, nullable=False, index=True)
     user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False, index=True)
     created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+
+@app.route('/api/reels/time', methods=['POST'])
+def add_reel_time():
+    uid = session.get('user_id')
+    if not uid:
+        return jsonify({"error": "Unauthorized"}), 401
+
+    data = request.get_json(silent=True) or {}
+    try:
+        secs = int(data.get('seconds', 0))
+    except (TypeError, ValueError):
+        return jsonify({"error": "seconds must be a number"}), 400
+    secs = max(0, min(secs, 7200))          # cap one report at 2 hours
+    if secs == 0:
+        return jsonify({"status": "success"}), 200
+
+    today = datetime.now(IST).date()
+    try:
+        updated = ReelDaily.query.filter_by(user_id=uid, date=today).update(
+            {"seconds": ReelDaily.seconds + secs}, synchronize_session=False)
+        if not updated:
+            db.session.add(ReelDaily(user_id=uid, date=today, seconds=secs))
+        db.session.commit()
+        return jsonify({"status": "success"}), 200
+    except Exception as e:
+        db.session.rollback()
+        print(f"❌ Reel time save failed: {e}")
+        return jsonify({"error": "Save failed"}), 500
+
+
+@app.route('/api/reels/today', methods=['GET'])
+def reels_today():
+    uid = session.get('user_id')
+    if not uid:
+        return jsonify({"error": "Unauthorized"}), 401
+
+    today = datetime.now(IST).date()
+    reel = ReelDaily.query.filter_by(user_id=uid, date=today).first()
+    log = StepLog.query.filter_by(user_id=uid, date=today).first()
+
+    reel_seconds = reel.seconds if reel else 0
+    steps = ((log.walking_steps or 0) + (log.treadmill_steps or 0)) if log else 0
+
+    return jsonify({
+        "status": "success",
+        "reel_seconds": reel_seconds,
+        "reel_minutes": round(reel_seconds / 60),
+        "steps": steps,
+    }), 200
 
 B2_BUCKET = os.getenv('BACKBLAZE_BUCKET_NAME')
 _b2_endpoint = (os.getenv('BACKBLAZE_ENDPOINT') or '').strip()
@@ -2216,6 +2272,7 @@ def admin_delete_user(user_id):
         StepLog.query.filter_by(user_id=target.id).delete()
         StepSyncEvent.query.filter_by(user_id=target.id).delete()
         Todo.query.filter_by(user_id=target.id).delete()
+        ReelDaily.query.filter_by(user_id=target.id).delete()
         db.session.delete(target)
         db.session.commit()
         return jsonify({"status": "success", "message": f"User #{user_id} deleted"}), 200
