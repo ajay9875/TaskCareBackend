@@ -209,6 +209,17 @@ class StepSyncEvent(db.Model):
     user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False, index=True)
     created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
 
+def format_reel_duration(secs):
+    secs = int(secs or 0)
+    if secs < 60:
+        return f"{secs}s"
+    if secs < 3600:
+        return f"{secs // 60} min"
+    hours = secs / 3600
+    if hours < 100:
+        return f"{hours:.1f}".rstrip('0').rstrip('.') + " hr"
+    return format_compact_number(round(hours), decimals=1) + " hr"
+
 @app.route('/api/reels/time', methods=['POST'])
 def add_reel_time():
     uid = session.get('user_id')
@@ -2493,38 +2504,7 @@ def sync_steps():
         "treadmill_steps": log.treadmill_steps
     }), 200
 
-# NEW:📊 UPDATED Dynamically calculates and returns exactly 15 sequential days with combined step totals
-# 📊 FIXED: Dynamically calculates and returns 30 sequential days with fully separated mode tracking data
-"""@app.route('/api/steps/performance', methods=['GET'])
-def get_performance():
-    if 'user_id' not in session:
-        return jsonify({"error": "Unauthorized"}), 401
-
-    user = User.query.get(session['user_id'])
-    today = datetime.now(IST).date()
-    existing_logs = StepLog.query.filter_by(user_id=user.id).all()
-    logs_dict = {l.date: l for l in existing_logs}
-
-    # ✅ NEW: Fetch all distinct dates from DB, sorted descending
-    all_dates = sorted(logs_dict.keys(), reverse=True)
-
-    history_data = []
-    for target_date in all_dates:
-        db_row = logs_dict[target_date]
-        w_steps = db_row.walking_steps if db_row.walking_steps is not None else 0
-        t_steps = db_row.treadmill_steps if db_row.treadmill_steps is not None else 0
-        total_steps = w_steps + t_steps
-        current_target = user.target_steps if target_date == today else (db_row.target_steps or 5000)
-
-        history_data.append({
-            "date": target_date.strftime('%d %b'),
-            "steps": total_steps,
-            "walking_steps": w_steps,
-            "treadmill_steps": t_steps,
-            "target_steps": current_target
-        })
-
-    return jsonify({"status": "success", "history": history_data}), 200"""
+# 📊 FIXED: Dynamically calculates and returns Lifetime sequential days with fully separated mode tracking data
 
 @app.route('/api/steps/performance', methods=['GET'])
 def get_performance():
@@ -2533,41 +2513,44 @@ def get_performance():
 
     user = User.query.get(session['user_id'])
     today = datetime.now(IST).date()
-    existing_logs = StepLog.query.filter_by(user_id=user.id).all()
-    logs_dict = {l.date: l for l in existing_logs}
+    logs_dict = {l.date: l for l in StepLog.query.filter_by(user_id=user.id).all()}
+    reel_by_date = {r.date: (r.seconds or 0)
+                    for r in ReelDaily.query.filter_by(user_id=user.id).all()}
+    total_reel = sum(reel_by_date.values())
 
-    all_dates = sorted(logs_dict.keys(), reverse=True)
+    all_dates = sorted(set(logs_dict) | set(reel_by_date), reverse=True)
 
     history_data = []
     total_walking = 0
     total_treadmill = 0
 
     for target_date in all_dates:
-        db_row = logs_dict[target_date]
-        w_steps = db_row.walking_steps or 0
-        t_steps = db_row.treadmill_steps or 0
-
+        db_row = logs_dict.get(target_date)
+        w_steps = (db_row.walking_steps or 0) if db_row else 0
+        t_steps = (db_row.treadmill_steps or 0) if db_row else 0
         total_walking += w_steps
         total_treadmill += t_steps
 
-        total_steps = w_steps + t_steps
-        current_target = user.target_steps if target_date == today else (db_row.target_steps or 5000)
+        if target_date == today:
+            current_target = user.target_steps or 5000
+        else:
+            current_target = (db_row.target_steps if db_row else None) or user.target_steps or 5000
 
+        reel_secs = reel_by_date.get(target_date, 0)
         history_data.append({
             "date": target_date.strftime('%d %b'),
-            "date_iso": target_date.isoformat(),            # "2024-11-02"
-            "date_full": target_date.strftime('%d %b %Y'),  # "02 Nov 2024"
+            "date_iso": target_date.isoformat(),
+            "date_full": target_date.strftime('%d %b %Y'),
             "year": target_date.year,
-            "steps": total_steps,
+            "steps": w_steps + t_steps,
             "walking_steps": w_steps,
             "treadmill_steps": t_steps,
             "target_steps": current_target,
+            "reel_seconds": reel_secs,
+            "reel_time": format_reel_duration(reel_secs),
         })
 
     combined = total_walking + total_treadmill
-
-    # ✅ Pre-formatted lifetime summary for the History header card
-    # Replace the summary block with:
     summary = {
         "walking_steps":   format_metric(total_walking),
         "treadmill_steps": format_metric(total_treadmill),
@@ -2578,14 +2561,12 @@ def get_performance():
         "combined_steps":  format_metric(combined),
         "combined_km":     format_metric(round(combined * 0.000762, 2)),
         "combined_cal":    format_metric(round(total_walking * 0.04) + round(total_treadmill * 0.0575)),
-        "days_tracked":    len(all_dates),
+        "days_tracked":    len(logs_dict),          # step days only, unchanged meaning
+        "reel_seconds":    total_reel,
+        "reel_time":       format_reel_duration(total_reel),
     }
 
-    return jsonify({
-        "status": "success",
-        "history": history_data,
-        "summary": summary,
-    }), 200
+    return jsonify({"status": "success", "history": history_data, "summary": summary}), 200
 
 # Update target steps by user (This allows users to set their own goals from the mobile app)
 @app.route('/api/steps/update-target', methods=['POST'])
@@ -3625,6 +3606,7 @@ def public_stats():
         # 3. New counts: Total API Calls (from the AppStat table we created)
         stat = AppStat.query.filter_by(key='total_api_calls').first()
         total_api_calls = stat.value if stat else 0
+        total_reel_seconds = int( db.session.query(func.coalesce(func.sum(ReelDaily.seconds), 0)).scalar() or 0 )
 
         return jsonify({
             "status": "success",
@@ -3634,6 +3616,7 @@ def public_stats():
             "tasks_handled": int(tasks_handled),
             "total_teams": int(total_teams),           # ✅ Added
             "total_api_calls": int(total_api_calls),   # ✅ Added
+            "total_reel_seconds": total_reel_seconds,
             # ✅ Pre-formatted display strings
             "display": {
                 "total_users":   format_compact_number(total_users),
@@ -3641,6 +3624,7 @@ def public_stats():
                 "tasks_handled": format_compact_number(tasks_handled),
                 "total_teams":   format_compact_number(total_teams),      # ✅ Added
                 "total_api_calls": format_compact_number(total_api_calls), # ✅ Added
+                "total_reel_time": format_reel_duration(total_reel_seconds),
             },
         }), 200
     except Exception as e:
