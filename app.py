@@ -996,9 +996,19 @@ def profile_avatar():
 
 # ---------- stories ----------
 def _active_stories():
-    q = Story.query
+    q = Story.query.filter(Story.is_deleted == False)
     if STORY_TTL_HOURS:
-        q = q.filter(Story.created_at >= datetime.utcnow() - timedelta(hours=STORY_TTL_HOURS))
+        # Prefer explicit expires_at; fall back to created_at + TTL
+        cutoff = datetime.utcnow()
+        q = q.filter(
+            db.or_(
+                Story.expires_at > cutoff,
+                db.and_(
+                    Story.expires_at.is_(None),
+                    Story.created_at >= cutoff - timedelta(hours=STORY_TTL_HOURS)
+                )
+            )
+        )
     return q
 
 def _purge_expired_stories():
@@ -1006,7 +1016,12 @@ def _purge_expired_stories():
         return
     try:
         cutoff = datetime.utcnow() - timedelta(hours=STORY_TTL_HOURS)
-        old = Story.query.filter(Story.created_at < cutoff).limit(50).all()
+        old = (Story.query
+               .filter(db.or_(
+                   Story.expires_at < datetime.utcnow(),
+                   db.and_(Story.expires_at.is_(None), Story.created_at < cutoff)
+               ))
+               .limit(50).all())
         files = [s.file for s in old]
         for s in old:
             db.session.delete(s)
@@ -1016,57 +1031,6 @@ def _purge_expired_stories():
     except Exception as e:
         db.session.rollback()
         print(f"❌ story purge failed: {e}")
-
-@app.route('/api/stories', methods=['GET'])
-def list_stories():
-    uid = session.get('user_id')
-    if not uid:
-        return jsonify({"status": "error", "error": "Unauthorized"}), 401
-
-    _purge_expired_stories()
-
-    # You see your own stories plus those of people who share a group team with you
-    group_ids = [r[0] for r in (db.session.query(TeamMember.team_id)
-                 .join(Team, Team.id == TeamMember.team_id)
-                 .filter(TeamMember.user_id == uid, Team.is_direct == False).all())]
-    visible = {uid}
-    if group_ids:
-        visible |= {r[0] for r in db.session.query(TeamMember.user_id)
-                    .filter(TeamMember.team_id.in_(group_ids)).all()}
-
-    stories = (_active_stories().filter(Story.user_id.in_(visible))
-               .order_by(Story.created_at.asc()).all())
-    by_user = {}
-    for s in stories:
-        by_user.setdefault(s.user_id, []).append(s)
-
-    users = {u.id: u for u in User.query.filter(User.id.in_(visible)).all()}
-
-    def build(u, items):
-        return {
-            "user_id": u.id,
-            "name": u.name,
-            "avatar_url": _signed_image_url(AVATAR_PREFIX, u.avatar_file),
-            "avatar_key": u.avatar_file,
-            "is_me": u.id == uid,
-            "stories": [{
-                "id": s.id,
-                "key": s.file,
-                "url": _signed_image_url(STORY_PREFIX, s.file),
-                "caption": s.caption,
-                "created_at": _iso_utc(s.created_at),
-            } for s in items],
-        }
-
-    groups = []
-    if uid in users:                                   # you always come first
-        groups.append(build(users[uid], by_user.get(uid, [])))
-    others = [(uid2, items) for uid2, items in by_user.items() if uid2 != uid and uid2 in users]
-    others.sort(key=lambda p: p[1][-1].created_at, reverse=True)   # newest first
-    for uid2, items in others:
-        groups.append(build(users[uid2], items))
-
-    return jsonify({"status": "success", "groups": groups}), 200
 
 @app.route('/api/stories', methods=['POST'])
 def add_story():
@@ -1092,7 +1056,13 @@ def add_story():
         return jsonify({"error": "Upload failed. Please try again."}), 500
 
     try:
-        story = Story(user_id=uid, file=name, caption=caption)
+        story = Story(
+            user_id=uid,
+            file=name,
+            caption=caption,
+            media_type='image',                       # or 'video' if you support it
+            expires_at=datetime.utcnow() + timedelta(hours=STORY_TTL_HOURS) if STORY_TTL_HOURS else None,
+        )        
         db.session.add(story)
         db.session.commit()
     except Exception as e:
@@ -2552,9 +2522,9 @@ def admin_delete_user(user_id):
         Todo.query.filter_by(user_id=target.id).delete()
         ReelDaily.query.filter_by(user_id=target.id).delete()
         for (fn,) in db.session.query(Story.file).filter_by(user_id=target.id).all():
-            _remove_story_file(fn)
+            _delete_image(STORY_PREFIX, fn)
         Story.query.filter_by(user_id=target.id).delete()
-        _remove_avatar_file(target.avatar_file)
+        _delete_image(AVATAR_PREFIX, target.avatar_file)
         db.session.delete(target)
         db.session.commit()
         return jsonify({"status": "success", "message": f"User #{user_id} deleted"}), 200
@@ -3639,6 +3609,15 @@ class Story(db.Model):
     caption = db.Column(db.String(200), nullable=True)
     created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, index=True)
 
+    # 🆕 NEW COLUMNS
+    viewed_by = db.Column(db.Text, nullable=True)        # JSON list of user_ids who viewed
+    media_type = db.Column(db.String(20), nullable=False, default='image')  # image | video
+    duration_seconds = db.Column(db.Integer, nullable=True)   # for video stories
+    expires_at = db.Column(db.DateTime, nullable=True, index=True)  # explicit expiry
+    is_deleted = db.Column(db.Boolean, nullable=False, default=False)
+
+    user = db.relationship('User', backref=db.backref('stories', lazy=True))
+
 def _story_url(name):
     if not name or not STORY_NAME_RE.match(name):
         return None
@@ -3722,57 +3701,76 @@ def upload_story():
 def list_stories():
     uid = session.get('user_id')
     if not uid:
+        return jsonify({"status": "error", "error": "Unauthorized"}), 401
+
+    _purge_expired_stories()
+
+    # You see your own stories plus those of people who share a group team with you
+    group_ids = [r[0] for r in (db.session.query(TeamMember.team_id)
+                 .join(Team, Team.id == TeamMember.team_id)
+                 .filter(TeamMember.user_id == uid, Team.is_direct == False).all())]
+    visible = {uid}
+    if group_ids:
+        visible |= {r[0] for r in db.session.query(TeamMember.user_id)
+                    .filter(TeamMember.team_id.in_(group_ids)).all()}
+
+    stories = (_active_stories().filter(Story.user_id.in_(visible))
+               .order_by(Story.created_at.asc()).all())
+    by_user = {}
+    for s in stories:
+        by_user.setdefault(s.user_id, []).append(s)
+
+    users = {u.id: u for u in User.query.filter(User.id.in_(visible)).all()}
+
+    def build(u, items):
+        return {
+            "user_id": u.id,
+            "name": u.name,
+            "avatar_url": _signed_image_url(AVATAR_PREFIX, u.avatar_file),
+            "avatar_key": u.avatar_file,
+            "is_me": u.id == uid,
+            "stories": [{
+                "id": s.id,
+                "key": s.file,
+                "url": _signed_image_url(STORY_PREFIX, s.file),
+                "caption": s.caption,
+                "media_type": s.media_type or 'image',
+                "duration_seconds": s.duration_seconds,
+                "created_at": _iso_utc(s.created_at),
+            } for s in items],
+        }
+
+    groups = []
+    if uid in users:                                   # you always come first
+        groups.append(build(users[uid], by_user.get(uid, [])))
+    others = [(uid2, items) for uid2, items in by_user.items() if uid2 != uid and uid2 in users]
+    others.sort(key=lambda p: p[1][-1].created_at, reverse=True)   # newest first
+    for uid2, items in others:
+        groups.append(build(users[uid2], items))
+
+    return jsonify({"status": "success", "groups": groups}), 200
+
+@app.route('/api/stories/<int:story_id>/view', methods=['POST'])
+def mark_story_viewed(story_id):
+    uid = session.get('user_id')
+    if not uid:
         return jsonify({"error": "Unauthorized"}), 401
 
-    cutoff = datetime.utcnow() - STORY_TTL
+    story = Story.query.filter_by(id=story_id, is_deleted=False).first()
+    if not story:
+        return jsonify({"error": "Story not found"}), 404
 
-    # lazy cleanup of expired stories
     try:
-        old = Story.query.filter(Story.created_at < cutoff).limit(50).all()
-        old_files = [s.file for s in old]
-        for s in old:
-            db.session.delete(s)
-        db.session.commit()
-        for fn in old_files:
-            _remove_story_file(fn)
-    except Exception:
+        seen = json.loads(story.viewed_by) if story.viewed_by else []
+        if uid not in seen:
+            seen.append(uid)
+            story.viewed_by = json.dumps(seen)
+            db.session.commit()
+        return jsonify({"status": "success"}), 200
+    except Exception as e:
         db.session.rollback()
-
-    # people who share at least one group team with me, plus me
-    team_ids = [r[0] for r in db.session.query(TeamMember.team_id)
-                .join(Team, Team.id == TeamMember.team_id)
-                .filter(TeamMember.user_id == uid, Team.is_direct == False).all()]
-    user_ids = {uid}
-    if team_ids:
-        user_ids |= {r[0] for r in db.session.query(TeamMember.user_id)
-                     .filter(TeamMember.team_id.in_(team_ids)).all()}
-
-    stories = (Story.query
-               .filter(Story.user_id.in_(user_ids), Story.created_at >= cutoff)
-               .order_by(Story.created_at.asc()).all())
-    users = {u.id: u for u in User.query.filter(User.id.in_(user_ids)).all()}
-
-    groups = {}
-    for s in stories:
-        u = users.get(s.user_id)
-        url = _story_url(s.file)
-        if not u or not url:
-            continue
-        g = groups.setdefault(u.id, {
-            "user_id": u.id, "name": u.name, **_avatar_payload(u),
-            "is_me": u.id == uid, "stories": []})
-        g["stories"].append({"id": s.id, "url": url, "caption": s.caption,
-                             "created_at": _iso_utc(s.created_at)})
-
-    me = users.get(uid)
-    if me and uid not in groups:
-        groups[uid] = {"user_id": uid, "name": me.name, **_avatar_payload(me),
-                       "is_me": True, "stories": []}
-
-    out = sorted(groups.values(),
-                 key=lambda g: (not g["is_me"],
-                                -(len(g["stories"]) and g["stories"][-1]["id"])))
-    return jsonify({"status": "success", "groups": out}), 200
+        print(f"❌ mark viewed failed: {e}")
+        return jsonify({"error": "Failed"}), 500
 
 @app.route('/api/stories/<int:story_id>', methods=['DELETE'])
 def delete_story(story_id):
