@@ -649,6 +649,8 @@ def get_my_team():
         members_data = []
         for m in team.members:
             user = User.query.get(m.user_id)
+            if not user:
+                continue
             log = StepLog.query.filter_by(user_id=user.id, date=today).first()
             steps = (log.walking_steps or 0) + (log.treadmill_steps or 0) if log else 0
 
@@ -660,6 +662,7 @@ def get_my_team():
                 "is_signed_in": user.is_signed_in,
                 "last_seen": (user.last_seen.isoformat() + "+05:30") if user.last_seen else None,
                 "avatar_url": _avatar_url(user),
+                "avatar_key": user.avatar_file,
             })
 
         teams_data.append({
