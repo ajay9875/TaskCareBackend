@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 from datetime import date, datetime, timedelta
 from zoneinfo import ZoneInfo
 import time
+import base64
 import threading
 import requests
 import json
@@ -3255,6 +3256,22 @@ MAX_AVATAR_BYTES = 5 * 1024 * 1024      # input limit; stored result is ~50 KB
 AVATAR_SIZE = 512
 AVATAR_NAME_RE = re.compile(r'^[a-f0-9]{32}\.jpg$')
 
+def _read_image_bytes():
+    """Accepts multipart 'file' OR JSON {"image_base64": "..."}."""
+    f = request.files.get('file')
+    if f is not None and f.filename:
+        return f.read(MAX_AVATAR_BYTES + 1)
+    j = request.get_json(silent=True) or {}
+    b64 = j.get('image_base64') or ''
+    if not isinstance(b64, str) or not b64:
+        return b''
+    if b64.startswith('data:') and ',' in b64:
+        b64 = b64.split(',', 1)[1]
+    try:
+        return base64.b64decode(b64)
+    except Exception:
+        return b''
+
 def _avatar_url(user):
     if not user or not user.avatar_file or not AVATAR_NAME_RE.match(user.avatar_file):
         return None
@@ -3294,28 +3311,19 @@ def get_avatar():
 @app.route('/api/profile/avatar', methods=['POST'])
 def upload_avatar():
     uid = session.get('user_id')
+    print(f"[avatar] hit uid={uid} ct={request.content_type!r} len={request.content_length}", flush=True)
     if not uid:
         return jsonify({"error": "Unauthorized"}), 401
     user = User.query.get(uid)
     if not user:
         return jsonify({"error": "User not found"}), 404
 
-    f = request.files.get('file')
-    if f is None or not f.filename:
-        return jsonify({"error": "No image selected"}), 400
-
-    ext = os.path.splitext(f.filename)[1].lower().lstrip('.')
-    mime = (f.mimetype or '').lower()
-    if ext not in AVATAR_EXTS and mime not in AVATAR_MIMES:
-        return jsonify({"error": "Only JPG or PNG images are allowed"}), 400
-
-    data = f.read(MAX_AVATAR_BYTES + 1)
+    data = _read_image_bytes()
     if not data:
-        return jsonify({"error": "The image is empty"}), 400
+        return jsonify({"error": "No image received"}), 400
     if len(data) > MAX_AVATAR_BYTES:
         return jsonify({"error": "Image too large (max 5 MB)"}), 413
 
-    # Real validation: decode the bytes, don't trust the extension
     try:
         img = Image.open(io.BytesIO(data))
         if img.format not in ('JPEG', 'PNG'):
@@ -3354,7 +3362,7 @@ def upload_avatar():
         return jsonify({"error": "Could not save your photo"}), 500
 
     if old and old != new_name:
-        _remove_avatar_file(old)          # only after the DB commit succeeded
+        _remove_avatar_file(old)
     return jsonify({"status": "success", **_avatar_payload(user)}), 200
 
 @app.route('/api/profile/avatar', methods=['DELETE'])
@@ -3442,22 +3450,22 @@ def _remove_story_file(name):
 @app.route('/api/stories', methods=['POST'])
 def upload_story():
     uid = session.get('user_id')
+    print(f"[story] hit uid={uid} ct={request.content_type!r} len={request.content_length}", flush=True)
     if not uid:
         return jsonify({"error": "Unauthorized"}), 401
 
-    f = request.files.get('file')
-    if f is None or not f.filename:
-        return jsonify({"error": "No image selected"}), 400
-    caption = (request.form.get('caption') or '').strip()[:200] or None
+    j = request.get_json(silent=True) or {}
+    caption = ((request.form.get('caption') or j.get('caption') or '')).strip()[:200] or None
 
     cutoff = datetime.utcnow() - STORY_TTL
-    active = Story.query.filter(Story.user_id == uid, Story.created_at >= cutoff).count()
+    active = Story.query.filter(Story.user_id == uid, Story.created_at >= cutoff,
+                                Story.is_deleted == False).count()
     if active >= MAX_ACTIVE_STORIES:
         return jsonify({"error": f"You can have at most {MAX_ACTIVE_STORIES} active stories"}), 400
 
-    data = f.read(MAX_AVATAR_BYTES + 1)
+    data = _read_image_bytes()
     if not data:
-        return jsonify({"error": "The image is empty"}), 400
+        return jsonify({"error": "No image received"}), 400
     if len(data) > MAX_AVATAR_BYTES:
         return jsonify({"error": "Image too large (max 5 MB)"}), 413
 
@@ -3559,6 +3567,8 @@ def mark_story_viewed(story_id):
     story = Story.query.filter_by(id=story_id, is_deleted=False).first()
     if not story:
         return jsonify({"error": "Story not found"}), 404
+    if story.user_id != uid and not _share_a_team(uid, story.user_id):
+        return jsonify({"error": "Forbidden"}), 403
 
     try:
         seen = json.loads(story.viewed_by) if story.viewed_by else []
@@ -3571,7 +3581,7 @@ def mark_story_viewed(story_id):
         db.session.rollback()
         print(f"❌ mark viewed failed: {e}")
         return jsonify({"error": "Failed"}), 500
-
+    
 @app.route('/api/stories/<int:story_id>', methods=['DELETE'])
 def delete_story(story_id):
     uid = session.get('user_id')
