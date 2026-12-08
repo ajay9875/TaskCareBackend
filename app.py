@@ -677,29 +677,26 @@ from sqlalchemy import distinct
 
 @app.route('/api/users/active', methods=['GET'])
 def get_active_users():
-
-    if 'user_id' not in session:
+    uid = session.get('user_id')
+    if not uid:
         return jsonify({"error": "Unauthorized"}), 401
-    
     try:
-        # 1. Join User and TeamMember. 
-        # 2. distinct() ensures we don't get duplicate users if they are in multiple teams.
-        active_users = db.session.query(User).join(
-            TeamMember, User.id == TeamMember.user_id
-        ).distinct().all()
-
-        # 3. Format the response explicitly
-        users_list = [{"user_id": u.id, "name": u.name} for u in active_users]
-
-        return jsonify({
-            "status": "success",
-            "users": users_list
-        }), 200
-
+        my_ids = [r[0] for r in (db.session.query(TeamMember.team_id)
+                  .join(Team, Team.id == TeamMember.team_id)
+                  .filter(TeamMember.user_id == uid, Team.is_direct == False).all())]
+        if not my_ids:
+            return jsonify({"status": "success", "users": []}), 200
+        users = (db.session.query(User)
+                 .join(TeamMember, TeamMember.user_id == User.id)
+                 .join(Team, Team.id == TeamMember.team_id)
+                 .filter(TeamMember.team_id.in_(my_ids), Team.is_direct == False,
+                         User.id != uid)
+                 .distinct().order_by(User.name).all())
+        return jsonify({"status": "success",
+                        "users": [{"user_id": u.id, "name": u.name} for u in users]}), 200
     except Exception as e:
-        # This will print the exact SQL error to your Flask terminal if it fails
-        print(f"ERROR fetching active users: {str(e)}")
-        return jsonify({"status": "error", "message": str(e)}), 500
+        print(f"❌ active users failed: {e}")
+        return jsonify({"status": "error", "message": "Could not load users"}), 500
     
 from urllib.parse import quote  # add at top of file
 
@@ -876,222 +873,6 @@ def _remove_chat_file(stored):
         except Exception as e:
             print(f"❌ B2 delete failed: {e}")
 
-import io
-
-AVATAR_PREFIX = 'avatars/'
-STORY_PREFIX = 'stories/'
-MAX_AVATAR_BYTES = 5 * 1024 * 1024
-MAX_STORY_BYTES = 8 * 1024 * 1024
-MAX_STORIES_PER_USER = 3
-STORY_TTL_HOURS = 24          # set to 0 to keep stories until the user deletes them
-IMG_NAME_RE = re.compile(r'^[a-f0-9]{32}\.(jpg|png)$')
-
-def _sniff_image(data):
-    if data[:3] == b'\xff\xd8\xff':
-        return 'jpg'
-    if data[:4] == b'\x89PNG':
-        return 'png'
-    return None
-
-def _read_image_upload(max_bytes):
-    """Returns (data, ext, error). Checks real file bytes, not just the name."""
-    f = request.files.get('file')
-    if f is None:
-        return None, None, "No file uploaded"
-    data = f.read()
-    if not data:
-        return None, None, "The file is empty"
-    if len(data) > max_bytes:
-        return None, None, f"Image too large (max {max_bytes // (1024 * 1024)} MB)"
-    ext = _sniff_image(data)
-    if not ext:
-        return None, None, "Please choose a JPG or PNG image"
-    return data, ext, None
-
-def _put_image(prefix, data, ext):
-    name = f"{secrets.token_hex(16)}.{ext}"
-    s3.upload_fileobj(
-        io.BytesIO(data), B2_BUCKET, prefix + name,
-        ExtraArgs={'ContentType': 'image/jpeg' if ext == 'jpg' else 'image/png'},
-    )
-    return name
-
-def _delete_image(prefix, name):
-    if name and IMG_NAME_RE.match(name):
-        try:
-            s3.delete_object(Bucket=B2_BUCKET, Key=prefix + name)
-        except Exception as e:
-            print(f"❌ B2 delete failed: {e}")
-
-def _signed_image_url(prefix, name):
-    if not name:
-        return None
-    try:
-        return s3.generate_presigned_url(
-            'get_object',
-            Params={'Bucket': B2_BUCKET, 'Key': prefix + name},
-            ExpiresIn=SIGNED_URL_TTL,
-        )
-    except Exception as e:
-        print(f"❌ presign failed: {e}")
-        return None
-
-# ---------- profile photo ----------
-@app.route('/api/profile/avatar', methods=['GET', 'POST', 'DELETE'])
-def profile_avatar():
-    uid = session.get('user_id')
-    if not uid:
-        return jsonify({"status": "error", "error": "Unauthorized"}), 401
-    user = User.query.get(uid)
-    if not user:
-        session.clear()
-        return jsonify({"status": "error", "error": "User not found"}), 401
-
-    if request.method == 'GET':
-        return jsonify({
-            "status": "success",
-            "avatar_url": _signed_image_url(AVATAR_PREFIX, user.avatar_file),
-            "avatar_key": user.avatar_file,   # stable per upload, used as the image cache key
-        }), 200
-
-    if request.method == 'POST':
-        data, ext, err = _read_image_upload(MAX_AVATAR_BYTES)
-        if err:
-            return jsonify({"status": "error", "error": err}), 400
-        try:
-            new_name = _put_image(AVATAR_PREFIX, data, ext)
-        except Exception as e:
-            print(f"❌ avatar upload failed: {e}")
-            return jsonify({"status": "error", "error": "Upload failed. Please try again."}), 500
-
-        old = user.avatar_file
-        try:
-            user.avatar_file = new_name
-            db.session.commit()
-        except Exception as e:
-            db.session.rollback()
-            _delete_image(AVATAR_PREFIX, new_name)
-            print(f"❌ avatar save failed: {e}")
-            return jsonify({"status": "error", "error": "Could not save photo"}), 500
-
-        _delete_image(AVATAR_PREFIX, old)     # only after the DB points at the new one
-        return jsonify({
-            "status": "success",
-            "avatar_url": _signed_image_url(AVATAR_PREFIX, new_name),
-            "avatar_key": new_name,
-        }), 200
-
-    # DELETE
-    old = user.avatar_file
-    if old:
-        try:
-            user.avatar_file = None
-            db.session.commit()
-        except Exception as e:
-            db.session.rollback()
-            print(f"❌ avatar remove failed: {e}")
-            return jsonify({"status": "error", "error": "Could not remove photo"}), 500
-        _delete_image(AVATAR_PREFIX, old)
-    return jsonify({"status": "success"}), 200
-
-# ---------- stories ----------
-def _active_stories():
-    q = Story.query.filter(Story.is_deleted == False)
-    if STORY_TTL_HOURS:
-        # Prefer explicit expires_at; fall back to created_at + TTL
-        cutoff = datetime.utcnow()
-        q = q.filter(
-            db.or_(
-                Story.expires_at > cutoff,
-                db.and_(
-                    Story.expires_at.is_(None),
-                    Story.created_at >= cutoff - timedelta(hours=STORY_TTL_HOURS)
-                )
-            )
-        )
-    return q
-
-def _purge_expired_stories():
-    if not STORY_TTL_HOURS:
-        return
-    try:
-        cutoff = datetime.utcnow() - timedelta(hours=STORY_TTL_HOURS)
-        old = (Story.query
-               .filter(db.or_(
-                   Story.expires_at < datetime.utcnow(),
-                   db.and_(Story.expires_at.is_(None), Story.created_at < cutoff)
-               ))
-               .limit(50).all())
-        files = [s.file for s in old]
-        for s in old:
-            db.session.delete(s)
-        db.session.commit()
-        for f in files:
-            _delete_image(STORY_PREFIX, f)
-    except Exception as e:
-        db.session.rollback()
-        print(f"❌ story purge failed: {e}")
-
-@app.route('/api/stories', methods=['POST'])
-def add_story():
-    uid = session.get('user_id')
-    if not uid:
-        return jsonify({"error": "Unauthorized"}), 401
-
-    _purge_expired_stories()
-    active = _active_stories().filter(Story.user_id == uid).count()
-    if active >= MAX_STORIES_PER_USER:
-        return jsonify({"error": f"You can have up to {MAX_STORIES_PER_USER} stories. "
-                                 "Delete one to add another."}), 400
-
-    data, ext, err = _read_image_upload(MAX_STORY_BYTES)
-    if err:
-        return jsonify({"error": err}), 400
-
-    caption = (request.form.get('caption') or '').strip()[:200] or None
-    try:
-        name = _put_image(STORY_PREFIX, data, ext)
-    except Exception as e:
-        print(f"❌ story upload failed: {e}")
-        return jsonify({"error": "Upload failed. Please try again."}), 500
-
-    try:
-        story = Story(
-            user_id=uid,
-            file=name,
-            caption=caption,
-            media_type='image',                       # or 'video' if you support it
-            expires_at=datetime.utcnow() + timedelta(hours=STORY_TTL_HOURS) if STORY_TTL_HOURS else None,
-        )        
-        db.session.add(story)
-        db.session.commit()
-    except Exception as e:
-        db.session.rollback()
-        _delete_image(STORY_PREFIX, name)
-        print(f"❌ story save failed: {e}")
-        return jsonify({"error": "Could not save story"}), 500
-
-    return jsonify({"status": "success", "id": story.id}), 201
-
-@app.route('/api/stories/<int:story_id>', methods=['DELETE'])
-def delete_story(story_id):
-    uid = session.get('user_id')
-    if not uid:
-        return jsonify({"error": "Unauthorized"}), 401
-    story = Story.query.filter_by(id=story_id, user_id=uid).first()   # owner only
-    if not story:
-        return jsonify({"error": "Story not found"}), 404
-    name = story.file
-    try:
-        db.session.delete(story)
-        db.session.commit()
-    except Exception as e:
-        db.session.rollback()
-        print(f"❌ story delete failed: {e}")
-        return jsonify({"error": "Delete failed"}), 500
-    _delete_image(STORY_PREFIX, name)
-    return jsonify({"status": "success"}), 200
-
 import mimetypes
 
 def _save_chat_upload(file_storage):
@@ -1105,7 +886,6 @@ def _save_chat_upload(file_storage):
         return None, "This file type is not allowed"
 
     # Read the whole file into memory (max 10 MB) so B2 receives plain bytes
-    import io
 
     data = file_storage.read()
     size = len(data)
@@ -2522,9 +2302,9 @@ def admin_delete_user(user_id):
         Todo.query.filter_by(user_id=target.id).delete()
         ReelDaily.query.filter_by(user_id=target.id).delete()
         for (fn,) in db.session.query(Story.file).filter_by(user_id=target.id).all():
-            _delete_image(STORY_PREFIX, fn)
+            _remove_story_file(fn)
         Story.query.filter_by(user_id=target.id).delete()
-        _delete_image(AVATAR_PREFIX, target.avatar_file)
+        _remove_avatar_file(target.avatar_file)
         db.session.delete(target)
         db.session.commit()
         return jsonify({"status": "success", "message": f"User #{user_id} deleted"}), 200
@@ -3608,15 +3388,33 @@ class Story(db.Model):
     file = db.Column(db.String(80), nullable=False)
     caption = db.Column(db.String(200), nullable=True)
     created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, index=True)
-
-    # 🆕 NEW COLUMNS
-    viewed_by = db.Column(db.Text, nullable=True)        # JSON list of user_ids who viewed
-    media_type = db.Column(db.String(20), nullable=False, default='image')  # image | video
-    duration_seconds = db.Column(db.Integer, nullable=True)   # for video stories
-    expires_at = db.Column(db.DateTime, nullable=True, index=True)  # explicit expiry
+    viewed_by = db.Column(db.Text, nullable=True)
+    media_type = db.Column(db.String(20), nullable=False, default='image')
+    duration_seconds = db.Column(db.Integer, nullable=True)
+    expires_at = db.Column(db.DateTime, nullable=True, index=True)
     is_deleted = db.Column(db.Boolean, nullable=False, default=False)
 
     user = db.relationship('User', backref=db.backref('stories', lazy=True))
+
+def _active_stories():
+    return Story.query.filter(
+        Story.is_deleted == False,
+        Story.created_at >= datetime.utcnow() - STORY_TTL,
+    )
+
+def _purge_expired_stories():
+    try:
+        cutoff = datetime.utcnow() - STORY_TTL
+        old = Story.query.filter(Story.created_at < cutoff).limit(50).all()
+        files = [s.file for s in old]
+        for s in old:
+            db.session.delete(s)
+        db.session.commit()
+        for f in files:
+            _remove_story_file(f)
+    except Exception as e:
+        db.session.rollback()
+        print(f"❌ story purge failed: {e}")
 
 def _story_url(name):
     if not name or not STORY_NAME_RE.match(name):
@@ -3705,7 +3503,6 @@ def list_stories():
 
     _purge_expired_stories()
 
-    # You see your own stories plus those of people who share a group team with you
     group_ids = [r[0] for r in (db.session.query(TeamMember.team_id)
                  .join(Team, Team.id == TeamMember.team_id)
                  .filter(TeamMember.user_id == uid, Team.is_direct == False).all())]
@@ -3726,13 +3523,13 @@ def list_stories():
         return {
             "user_id": u.id,
             "name": u.name,
-            "avatar_url": _signed_image_url(AVATAR_PREFIX, u.avatar_file),
+            "avatar_url": _avatar_url(u),
             "avatar_key": u.avatar_file,
             "is_me": u.id == uid,
             "stories": [{
                 "id": s.id,
                 "key": s.file,
-                "url": _signed_image_url(STORY_PREFIX, s.file),
+                "url": _story_url(s.file),
                 "caption": s.caption,
                 "media_type": s.media_type or 'image',
                 "duration_seconds": s.duration_seconds,
@@ -3741,12 +3538,12 @@ def list_stories():
         }
 
     groups = []
-    if uid in users:                                   # you always come first
+    if uid in users:
         groups.append(build(users[uid], by_user.get(uid, [])))
-    others = [(uid2, items) for uid2, items in by_user.items() if uid2 != uid and uid2 in users]
-    others.sort(key=lambda p: p[1][-1].created_at, reverse=True)   # newest first
-    for uid2, items in others:
-        groups.append(build(users[uid2], items))
+    others = [(u2, items) for u2, items in by_user.items() if u2 != uid and u2 in users]
+    others.sort(key=lambda p: p[1][-1].created_at, reverse=True)
+    for u2, items in others:
+        groups.append(build(users[u2], items))
 
     return jsonify({"status": "success", "groups": groups}), 200
 
