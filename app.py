@@ -2308,7 +2308,7 @@ def admin_delete_user(user_id):
         db.session.rollback()
         print(f"❌ Delete user failed: {e}")
         return jsonify({"status": "error", "message": "Delete failed"}), 500
-
+ 
 # ======================
 # API ENDPOINTS
 # ======================
