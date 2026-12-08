@@ -28,6 +28,9 @@ from flask_migrate import Migrate  # 🚀 Import Flask-Migrate
 from itsdangerous import BadSignature, URLSafeTimedSerializer
 import boto3
 from botocore.config import Config
+import io
+from PIL import Image, ImageOps, UnidentifiedImageError
+Image.MAX_IMAGE_PIXELS = 40_000_000   # blocks decompression bombs
 
 load_dotenv()
 
@@ -157,6 +160,7 @@ class User(db.Model):
     name = db.Column(db.String(150), nullable=False)
     email = db.Column(db.String(150), unique=True, nullable=False)
     password = db.Column(db.String(200), nullable=False)
+    avatar_file = db.Column(db.String(80), nullable=True)
     todos = db.relationship('Todo', backref='user', lazy=True)
     otp = db.Column(db.String(6), nullable=True)
     otp_expiry = db.Column(db.DateTime, nullable=True)
@@ -2296,6 +2300,7 @@ def admin_delete_user(user_id):
         StepSyncEvent.query.filter_by(user_id=target.id).delete()
         Todo.query.filter_by(user_id=target.id).delete()
         ReelDaily.query.filter_by(user_id=target.id).delete()
+        _remove_avatar_file(target.avatar_file)
         db.session.delete(target)
         db.session.commit()
         return jsonify({"status": "success", "message": f"User #{user_id} deleted"}), 200
@@ -3233,6 +3238,136 @@ def get_dashboard_data():
         "date_updated": t.date_updated.isoformat() if t.date_updated else None} for t in all_tasks]
     }), 200
 
+# ======================
+# PROFILE PICTURE
+# ======================
+AVATAR_PREFIX = 'avatars/'
+AVATAR_EXTS = {'jpg', 'jpeg', 'png'}
+AVATAR_MIMES = {'image/jpeg', 'image/jpg', 'image/png'}
+MAX_AVATAR_BYTES = 5 * 1024 * 1024      # input limit; stored result is ~50 KB
+AVATAR_SIZE = 512
+AVATAR_NAME_RE = re.compile(r'^[a-f0-9]{32}\.jpg$')
+
+def _avatar_url(user):
+    if not user or not user.avatar_file or not AVATAR_NAME_RE.match(user.avatar_file):
+        return None
+    try:
+        return s3.generate_presigned_url(
+            'get_object',
+            Params={'Bucket': B2_BUCKET,
+                    'Key': AVATAR_PREFIX + user.avatar_file,
+                    'ResponseContentType': 'image/jpeg'},
+            ExpiresIn=SIGNED_URL_TTL,
+        )
+    except Exception as e:
+        print(f"❌ avatar presign failed: {e}")
+        return None
+
+def _avatar_payload(user):
+    url = _avatar_url(user)
+    return {"avatar_url": url, "avatar_key": user.avatar_file if url else None}
+
+def _remove_avatar_file(name):
+    if name and AVATAR_NAME_RE.match(name):
+        try:
+            s3.delete_object(Bucket=B2_BUCKET, Key=AVATAR_PREFIX + name)
+        except Exception as e:
+            print(f"❌ avatar delete failed: {e}")
+
+@app.route('/api/profile/avatar', methods=['GET'])
+def get_avatar():
+    uid = session.get('user_id')
+    if not uid:
+        return jsonify({"error": "Unauthorized"}), 401
+    user = User.query.get(uid)
+    if not user:
+        return jsonify({"error": "User not found"}), 404
+    return jsonify({"status": "success", **_avatar_payload(user)}), 200
+
+@app.route('/api/profile/avatar', methods=['POST'])
+def upload_avatar():
+    uid = session.get('user_id')
+    if not uid:
+        return jsonify({"error": "Unauthorized"}), 401
+    user = User.query.get(uid)
+    if not user:
+        return jsonify({"error": "User not found"}), 404
+
+    f = request.files.get('file')
+    if f is None or not f.filename:
+        return jsonify({"error": "No image selected"}), 400
+
+    ext = os.path.splitext(f.filename)[1].lower().lstrip('.')
+    mime = (f.mimetype or '').lower()
+    if ext not in AVATAR_EXTS and mime not in AVATAR_MIMES:
+        return jsonify({"error": "Only JPG or PNG images are allowed"}), 400
+
+    data = f.read(MAX_AVATAR_BYTES + 1)
+    if not data:
+        return jsonify({"error": "The image is empty"}), 400
+    if len(data) > MAX_AVATAR_BYTES:
+        return jsonify({"error": "Image too large (max 5 MB)"}), 413
+
+    # Real validation: decode the bytes, don't trust the extension
+    try:
+        img = Image.open(io.BytesIO(data))
+        if img.format not in ('JPEG', 'PNG'):
+            raise ValueError("bad format")
+        img = ImageOps.exif_transpose(img)
+        if img.mode in ('RGBA', 'LA') or (img.mode == 'P' and 'transparency' in img.info):
+            img = img.convert('RGBA')
+            bg = Image.new('RGB', img.size, (255, 255, 255))
+            bg.paste(img, mask=img.split()[-1])
+            img = bg
+        else:
+            img = img.convert('RGB')
+        img = ImageOps.fit(img, (AVATAR_SIZE, AVATAR_SIZE), Image.LANCZOS)
+        out = io.BytesIO()
+        img.save(out, 'JPEG', quality=82, optimize=True)
+        out.seek(0)
+    except (UnidentifiedImageError, ValueError, OSError, Image.DecompressionBombError):
+        return jsonify({"error": "Invalid or unsupported image. Use a JPG or PNG."}), 400
+
+    new_name = f"{secrets.token_hex(16)}.jpg"
+    try:
+        s3.upload_fileobj(out, B2_BUCKET, AVATAR_PREFIX + new_name,
+                          ExtraArgs={'ContentType': 'image/jpeg'})
+    except Exception as e:
+        print(f"❌ avatar upload failed: {e}")
+        return jsonify({"error": "Upload failed. Please try again."}), 502
+
+    old = user.avatar_file
+    try:
+        user.avatar_file = new_name
+        db.session.commit()
+    except Exception as e:
+        db.session.rollback()
+        _remove_avatar_file(new_name)
+        print(f"❌ avatar save failed: {e}")
+        return jsonify({"error": "Could not save your photo"}), 500
+
+    if old and old != new_name:
+        _remove_avatar_file(old)          # only after the DB commit succeeded
+    return jsonify({"status": "success", **_avatar_payload(user)}), 200
+
+@app.route('/api/profile/avatar', methods=['DELETE'])
+def delete_avatar():
+    uid = session.get('user_id')
+    if not uid:
+        return jsonify({"error": "Unauthorized"}), 401
+    user = User.query.get(uid)
+    if not user:
+        return jsonify({"error": "User not found"}), 404
+    old = user.avatar_file
+    try:
+        user.avatar_file = None
+        db.session.commit()
+    except Exception as e:
+        db.session.rollback()
+        print(f"❌ avatar remove failed: {e}")
+        return jsonify({"error": "Could not remove your photo"}), 500
+    _remove_avatar_file(old)
+    return jsonify({"status": "success", "avatar_url": None, "avatar_key": None}), 200
 
 # Fetch user profile data
 @app.route('/api/profile', methods=['GET'])
