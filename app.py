@@ -659,6 +659,7 @@ def get_my_team():
                 "steps_today": steps,
                 "is_signed_in": user.is_signed_in,
                 "last_seen": (user.last_seen.isoformat() + "+05:30") if user.last_seen else None,
+                "avatar_url": _avatar_url(user),
             })
 
         teams_data.append({
@@ -676,6 +677,10 @@ from sqlalchemy import distinct
 
 @app.route('/api/users/active', methods=['GET'])
 def get_active_users():
+
+    if 'user_id' not in session:
+        return jsonify({"error": "Unauthorized"}), 401
+    
     try:
         # 1. Join User and TeamMember. 
         # 2. distinct() ensures we don't get duplicate users if they are in multiple teams.
@@ -870,6 +875,252 @@ def _remove_chat_file(stored):
             s3.delete_object(Bucket=B2_BUCKET, Key=B2_PREFIX + stored)
         except Exception as e:
             print(f"❌ B2 delete failed: {e}")
+
+import io
+
+AVATAR_PREFIX = 'avatars/'
+STORY_PREFIX = 'stories/'
+MAX_AVATAR_BYTES = 5 * 1024 * 1024
+MAX_STORY_BYTES = 8 * 1024 * 1024
+MAX_STORIES_PER_USER = 3
+STORY_TTL_HOURS = 24          # set to 0 to keep stories until the user deletes them
+IMG_NAME_RE = re.compile(r'^[a-f0-9]{32}\.(jpg|png)$')
+
+def _sniff_image(data):
+    if data[:3] == b'\xff\xd8\xff':
+        return 'jpg'
+    if data[:4] == b'\x89PNG':
+        return 'png'
+    return None
+
+def _read_image_upload(max_bytes):
+    """Returns (data, ext, error). Checks real file bytes, not just the name."""
+    f = request.files.get('file')
+    if f is None:
+        return None, None, "No file uploaded"
+    data = f.read()
+    if not data:
+        return None, None, "The file is empty"
+    if len(data) > max_bytes:
+        return None, None, f"Image too large (max {max_bytes // (1024 * 1024)} MB)"
+    ext = _sniff_image(data)
+    if not ext:
+        return None, None, "Please choose a JPG or PNG image"
+    return data, ext, None
+
+def _put_image(prefix, data, ext):
+    name = f"{secrets.token_hex(16)}.{ext}"
+    s3.upload_fileobj(
+        io.BytesIO(data), B2_BUCKET, prefix + name,
+        ExtraArgs={'ContentType': 'image/jpeg' if ext == 'jpg' else 'image/png'},
+    )
+    return name
+
+def _delete_image(prefix, name):
+    if name and IMG_NAME_RE.match(name):
+        try:
+            s3.delete_object(Bucket=B2_BUCKET, Key=prefix + name)
+        except Exception as e:
+            print(f"❌ B2 delete failed: {e}")
+
+def _signed_image_url(prefix, name):
+    if not name:
+        return None
+    try:
+        return s3.generate_presigned_url(
+            'get_object',
+            Params={'Bucket': B2_BUCKET, 'Key': prefix + name},
+            ExpiresIn=SIGNED_URL_TTL,
+        )
+    except Exception as e:
+        print(f"❌ presign failed: {e}")
+        return None
+
+# ---------- profile photo ----------
+@app.route('/api/profile/avatar', methods=['GET', 'POST', 'DELETE'])
+def profile_avatar():
+    uid = session.get('user_id')
+    if not uid:
+        return jsonify({"status": "error", "error": "Unauthorized"}), 401
+    user = User.query.get(uid)
+    if not user:
+        session.clear()
+        return jsonify({"status": "error", "error": "User not found"}), 401
+
+    if request.method == 'GET':
+        return jsonify({
+            "status": "success",
+            "avatar_url": _signed_image_url(AVATAR_PREFIX, user.avatar_file),
+            "avatar_key": user.avatar_file,   # stable per upload, used as the image cache key
+        }), 200
+
+    if request.method == 'POST':
+        data, ext, err = _read_image_upload(MAX_AVATAR_BYTES)
+        if err:
+            return jsonify({"status": "error", "error": err}), 400
+        try:
+            new_name = _put_image(AVATAR_PREFIX, data, ext)
+        except Exception as e:
+            print(f"❌ avatar upload failed: {e}")
+            return jsonify({"status": "error", "error": "Upload failed. Please try again."}), 500
+
+        old = user.avatar_file
+        try:
+            user.avatar_file = new_name
+            db.session.commit()
+        except Exception as e:
+            db.session.rollback()
+            _delete_image(AVATAR_PREFIX, new_name)
+            print(f"❌ avatar save failed: {e}")
+            return jsonify({"status": "error", "error": "Could not save photo"}), 500
+
+        _delete_image(AVATAR_PREFIX, old)     # only after the DB points at the new one
+        return jsonify({
+            "status": "success",
+            "avatar_url": _signed_image_url(AVATAR_PREFIX, new_name),
+            "avatar_key": new_name,
+        }), 200
+
+    # DELETE
+    old = user.avatar_file
+    if old:
+        try:
+            user.avatar_file = None
+            db.session.commit()
+        except Exception as e:
+            db.session.rollback()
+            print(f"❌ avatar remove failed: {e}")
+            return jsonify({"status": "error", "error": "Could not remove photo"}), 500
+        _delete_image(AVATAR_PREFIX, old)
+    return jsonify({"status": "success"}), 200
+
+# ---------- stories ----------
+def _active_stories():
+    q = Story.query
+    if STORY_TTL_HOURS:
+        q = q.filter(Story.created_at >= datetime.utcnow() - timedelta(hours=STORY_TTL_HOURS))
+    return q
+
+def _purge_expired_stories():
+    if not STORY_TTL_HOURS:
+        return
+    try:
+        cutoff = datetime.utcnow() - timedelta(hours=STORY_TTL_HOURS)
+        old = Story.query.filter(Story.created_at < cutoff).limit(50).all()
+        files = [s.file for s in old]
+        for s in old:
+            db.session.delete(s)
+        db.session.commit()
+        for f in files:
+            _delete_image(STORY_PREFIX, f)
+    except Exception as e:
+        db.session.rollback()
+        print(f"❌ story purge failed: {e}")
+
+@app.route('/api/stories', methods=['GET'])
+def list_stories():
+    uid = session.get('user_id')
+    if not uid:
+        return jsonify({"status": "error", "error": "Unauthorized"}), 401
+
+    _purge_expired_stories()
+
+    # You see your own stories plus those of people who share a group team with you
+    group_ids = [r[0] for r in (db.session.query(TeamMember.team_id)
+                 .join(Team, Team.id == TeamMember.team_id)
+                 .filter(TeamMember.user_id == uid, Team.is_direct == False).all())]
+    visible = {uid}
+    if group_ids:
+        visible |= {r[0] for r in db.session.query(TeamMember.user_id)
+                    .filter(TeamMember.team_id.in_(group_ids)).all()}
+
+    stories = (_active_stories().filter(Story.user_id.in_(visible))
+               .order_by(Story.created_at.asc()).all())
+    by_user = {}
+    for s in stories:
+        by_user.setdefault(s.user_id, []).append(s)
+
+    users = {u.id: u for u in User.query.filter(User.id.in_(visible)).all()}
+
+    def build(u, items):
+        return {
+            "user_id": u.id,
+            "name": u.name,
+            "avatar_url": _signed_image_url(AVATAR_PREFIX, u.avatar_file),
+            "avatar_key": u.avatar_file,
+            "is_me": u.id == uid,
+            "stories": [{
+                "id": s.id,
+                "key": s.file,
+                "url": _signed_image_url(STORY_PREFIX, s.file),
+                "caption": s.caption,
+                "created_at": _iso_utc(s.created_at),
+            } for s in items],
+        }
+
+    groups = []
+    if uid in users:                                   # you always come first
+        groups.append(build(users[uid], by_user.get(uid, [])))
+    others = [(uid2, items) for uid2, items in by_user.items() if uid2 != uid and uid2 in users]
+    others.sort(key=lambda p: p[1][-1].created_at, reverse=True)   # newest first
+    for uid2, items in others:
+        groups.append(build(users[uid2], items))
+
+    return jsonify({"status": "success", "groups": groups}), 200
+
+@app.route('/api/stories', methods=['POST'])
+def add_story():
+    uid = session.get('user_id')
+    if not uid:
+        return jsonify({"error": "Unauthorized"}), 401
+
+    _purge_expired_stories()
+    active = _active_stories().filter(Story.user_id == uid).count()
+    if active >= MAX_STORIES_PER_USER:
+        return jsonify({"error": f"You can have up to {MAX_STORIES_PER_USER} stories. "
+                                 "Delete one to add another."}), 400
+
+    data, ext, err = _read_image_upload(MAX_STORY_BYTES)
+    if err:
+        return jsonify({"error": err}), 400
+
+    caption = (request.form.get('caption') or '').strip()[:200] or None
+    try:
+        name = _put_image(STORY_PREFIX, data, ext)
+    except Exception as e:
+        print(f"❌ story upload failed: {e}")
+        return jsonify({"error": "Upload failed. Please try again."}), 500
+
+    try:
+        story = Story(user_id=uid, file=name, caption=caption)
+        db.session.add(story)
+        db.session.commit()
+    except Exception as e:
+        db.session.rollback()
+        _delete_image(STORY_PREFIX, name)
+        print(f"❌ story save failed: {e}")
+        return jsonify({"error": "Could not save story"}), 500
+
+    return jsonify({"status": "success", "id": story.id}), 201
+
+@app.route('/api/stories/<int:story_id>', methods=['DELETE'])
+def delete_story(story_id):
+    uid = session.get('user_id')
+    if not uid:
+        return jsonify({"error": "Unauthorized"}), 401
+    story = Story.query.filter_by(id=story_id, user_id=uid).first()   # owner only
+    if not story:
+        return jsonify({"error": "Story not found"}), 404
+    name = story.file
+    try:
+        db.session.delete(story)
+        db.session.commit()
+    except Exception as e:
+        db.session.rollback()
+        print(f"❌ story delete failed: {e}")
+        return jsonify({"error": "Delete failed"}), 500
+    _delete_image(STORY_PREFIX, name)
+    return jsonify({"status": "success"}), 200
 
 import mimetypes
 
@@ -2300,6 +2551,9 @@ def admin_delete_user(user_id):
         StepSyncEvent.query.filter_by(user_id=target.id).delete()
         Todo.query.filter_by(user_id=target.id).delete()
         ReelDaily.query.filter_by(user_id=target.id).delete()
+        for (fn,) in db.session.query(Story.file).filter_by(user_id=target.id).all():
+            _remove_story_file(fn)
+        Story.query.filter_by(user_id=target.id).delete()
         _remove_avatar_file(target.avatar_file)
         db.session.delete(target)
         db.session.commit()
@@ -3369,6 +3623,176 @@ def delete_avatar():
     _remove_avatar_file(old)
     return jsonify({"status": "success", "avatar_url": None, "avatar_key": None}), 200
 
+# ======================
+# STORIES (24h)
+# ======================
+STORY_PREFIX = 'stories/'
+STORY_TTL = timedelta(hours=24)
+MAX_ACTIVE_STORIES = 3
+STORY_NAME_RE = re.compile(r'^[a-f0-9]{32}\.jpg$')
+
+class Story(db.Model):
+    __tablename__ = 'story'
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False, index=True)
+    file = db.Column(db.String(80), nullable=False)
+    caption = db.Column(db.String(200), nullable=True)
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, index=True)
+
+def _story_url(name):
+    if not name or not STORY_NAME_RE.match(name):
+        return None
+    try:
+        return s3.generate_presigned_url(
+            'get_object',
+            Params={'Bucket': B2_BUCKET, 'Key': STORY_PREFIX + name,
+                    'ResponseContentType': 'image/jpeg'},
+            ExpiresIn=SIGNED_URL_TTL)
+    except Exception as e:
+        print(f"❌ story presign failed: {e}")
+        return None
+
+def _remove_story_file(name):
+    if name and STORY_NAME_RE.match(name):
+        try:
+            s3.delete_object(Bucket=B2_BUCKET, Key=STORY_PREFIX + name)
+        except Exception as e:
+            print(f"❌ story delete failed: {e}")
+
+@app.route('/api/stories', methods=['POST'])
+def upload_story():
+    uid = session.get('user_id')
+    if not uid:
+        return jsonify({"error": "Unauthorized"}), 401
+
+    f = request.files.get('file')
+    if f is None or not f.filename:
+        return jsonify({"error": "No image selected"}), 400
+    caption = (request.form.get('caption') or '').strip()[:200] or None
+
+    cutoff = datetime.utcnow() - STORY_TTL
+    active = Story.query.filter(Story.user_id == uid, Story.created_at >= cutoff).count()
+    if active >= MAX_ACTIVE_STORIES:
+        return jsonify({"error": f"You can have at most {MAX_ACTIVE_STORIES} active stories"}), 400
+
+    data = f.read(MAX_AVATAR_BYTES + 1)
+    if not data:
+        return jsonify({"error": "The image is empty"}), 400
+    if len(data) > MAX_AVATAR_BYTES:
+        return jsonify({"error": "Image too large (max 5 MB)"}), 413
+
+    try:
+        img = Image.open(io.BytesIO(data))
+        if img.format not in ('JPEG', 'PNG'):
+            raise ValueError("bad format")
+        img = ImageOps.exif_transpose(img)
+        if img.mode in ('RGBA', 'LA') or (img.mode == 'P' and 'transparency' in img.info):
+            img = img.convert('RGBA')
+            bg = Image.new('RGB', img.size, (255, 255, 255))
+            bg.paste(img, mask=img.split()[-1])
+            img = bg
+        else:
+            img = img.convert('RGB')
+        img.thumbnail((1080, 1920), Image.LANCZOS)
+        out = io.BytesIO()
+        img.save(out, 'JPEG', quality=80, optimize=True)
+        out.seek(0)
+    except (UnidentifiedImageError, ValueError, OSError, Image.DecompressionBombError):
+        return jsonify({"error": "Invalid or unsupported image. Use a JPG or PNG."}), 400
+
+    name = f"{secrets.token_hex(16)}.jpg"
+    try:
+        s3.upload_fileobj(out, B2_BUCKET, STORY_PREFIX + name,
+                          ExtraArgs={'ContentType': 'image/jpeg'})
+    except Exception as e:
+        print(f"❌ story upload failed: {e}")
+        return jsonify({"error": "Upload failed. Please try again."}), 502
+
+    try:
+        db.session.add(Story(user_id=uid, file=name, caption=caption))
+        db.session.commit()
+    except Exception as e:
+        db.session.rollback()
+        _remove_story_file(name)
+        print(f"❌ story save failed: {e}")
+        return jsonify({"error": "Could not save your story"}), 500
+    return jsonify({"status": "success"}), 201
+
+@app.route('/api/stories', methods=['GET'])
+def list_stories():
+    uid = session.get('user_id')
+    if not uid:
+        return jsonify({"error": "Unauthorized"}), 401
+
+    cutoff = datetime.utcnow() - STORY_TTL
+
+    # lazy cleanup of expired stories
+    try:
+        old = Story.query.filter(Story.created_at < cutoff).limit(50).all()
+        old_files = [s.file for s in old]
+        for s in old:
+            db.session.delete(s)
+        db.session.commit()
+        for fn in old_files:
+            _remove_story_file(fn)
+    except Exception:
+        db.session.rollback()
+
+    # people who share at least one group team with me, plus me
+    team_ids = [r[0] for r in db.session.query(TeamMember.team_id)
+                .join(Team, Team.id == TeamMember.team_id)
+                .filter(TeamMember.user_id == uid, Team.is_direct == False).all()]
+    user_ids = {uid}
+    if team_ids:
+        user_ids |= {r[0] for r in db.session.query(TeamMember.user_id)
+                     .filter(TeamMember.team_id.in_(team_ids)).all()}
+
+    stories = (Story.query
+               .filter(Story.user_id.in_(user_ids), Story.created_at >= cutoff)
+               .order_by(Story.created_at.asc()).all())
+    users = {u.id: u for u in User.query.filter(User.id.in_(user_ids)).all()}
+
+    groups = {}
+    for s in stories:
+        u = users.get(s.user_id)
+        url = _story_url(s.file)
+        if not u or not url:
+            continue
+        g = groups.setdefault(u.id, {
+            "user_id": u.id, "name": u.name, **_avatar_payload(u),
+            "is_me": u.id == uid, "stories": []})
+        g["stories"].append({"id": s.id, "url": url, "caption": s.caption,
+                             "created_at": _iso_utc(s.created_at)})
+
+    me = users.get(uid)
+    if me and uid not in groups:
+        groups[uid] = {"user_id": uid, "name": me.name, **_avatar_payload(me),
+                       "is_me": True, "stories": []}
+
+    out = sorted(groups.values(),
+                 key=lambda g: (not g["is_me"],
+                                -(len(g["stories"]) and g["stories"][-1]["id"])))
+    return jsonify({"status": "success", "groups": out}), 200
+
+@app.route('/api/stories/<int:story_id>', methods=['DELETE'])
+def delete_story(story_id):
+    uid = session.get('user_id')
+    if not uid:
+        return jsonify({"error": "Unauthorized"}), 401
+    s = Story.query.filter_by(id=story_id, user_id=uid).first()
+    if not s:
+        return jsonify({"error": "Story not found"}), 404
+    name = s.file
+    try:
+        db.session.delete(s)
+        db.session.commit()
+    except Exception as e:
+        db.session.rollback()
+        print(f"❌ story delete failed: {e}")
+        return jsonify({"error": "Delete failed"}), 500
+    _remove_story_file(name)
+    return jsonify({"status": "success"}), 200
+
 # Fetch user profile data
 @app.route('/api/profile', methods=['GET'])
 def get_profile():
@@ -3387,7 +3811,8 @@ def get_profile():
             "id": user.id,
             "name": user.name,
             "email": user.email,
-            "is_admin": _is_admin(user)        # ← ADD THIS ONE LIN
+            "is_admin": _is_admin(user),
+            **_avatar_payload(user),
         }
     }), 200
 
@@ -3428,9 +3853,12 @@ def update_profile():
             "id": user.id,
             "name": user.name,
             "email": user.email,
-            "is_admin": _is_admin(user),        # ← ADD THIS
+            "is_admin": _is_admin(user),
+            **_avatar_payload(user),
         }
     }), 200
+
+
 
 # ======================
 # LOGOUT API
