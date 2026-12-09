@@ -2573,7 +2573,7 @@ def get_performance():
             # get_performance, per-day row
             "reel_seconds": reel_secs,
             "reel_hours": round(reel_secs / 3600, 2),
-            "reel_time": format_reel_hours(reel_secs),
+            "reel_time": format_reel_duration(reel_secs),
         })
 
     combined = total_walking + total_treadmill
@@ -2590,7 +2590,7 @@ def get_performance():
         "days_tracked":    len(logs_dict),          # step days only, unchanged meaning
         "reel_seconds":    total_reel,
         "reel_hours":      round(total_reel / 3600, 2),
-        "reel_time":       format_reel_hours(total_reel),
+        "reel_time":       format_reel_duration(total_reel),
     }
 
     return jsonify({"status": "success", "history": history_data, "summary": summary}), 200
