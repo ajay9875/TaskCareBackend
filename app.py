@@ -216,26 +216,20 @@ class StepSyncEvent(db.Model):
 
 def format_reel_duration(secs):
     secs = int(secs or 0)
-    if secs < 60:
-        return f"{secs}s"
-    if secs < 3600:
-        return f"{secs // 60} min"
-    hours = secs / 3600
+    hours = secs / 3600.0
+    
+    # If it's less than 1 hour, we still show it in hours (e.g., 0.1 hr)
+    # If it's 0 seconds, show "0 hr"
+    if hours == 0:
+        return "0 hr"
+        
     if hours < 100:
+        # Format to 1 decimal place (e.g., 1.1, 10.5)
+        # .rstrip('0').rstrip('.') removes trailing zeros (e.g., 2.0 becomes 2)
         return f"{hours:.1f}".rstrip('0').rstrip('.') + " hr"
+        
+    # For 100+ hours, use the compact number format (e.g., 1.1M)
     return format_compact_number(round(hours), decimals=1) + " hr"
-
-def format_reel_hours(secs):
-    secs = int(secs or 0)
-    h, rem = divmod(secs, 3600)
-    m = rem // 60
-    if h >= 100:
-        return format_compact_number(h, decimals=1) + " hr"
-    if h:
-        return f"{h}h {m}m"
-    if m:
-        return f"{m}m"
-    return f"{secs}s"
 
 @app.route('/api/reels/time', methods=['POST'])
 def add_reel_time():
