@@ -4044,7 +4044,7 @@ def public_stats():
                 "tasks_handled": format_compact_number(tasks_handled),
                 "total_teams":   format_compact_number(total_teams),      # ✅ Added
                 "total_api_calls": format_compact_number(total_api_calls), # ✅ Added
-                "total_reel_time": format_reel_hours(total_reel_seconds),
+                "total_reel_time": format_reel_duration(total_reel_seconds),
             },
         }), 200
     except Exception as e:
