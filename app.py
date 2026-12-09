@@ -206,13 +206,84 @@ class StepLog(db.Model):
     walking_steps = db.Column(db.Integer, default=0)
     treadmill_steps = db.Column(db.Integer, default=0)
 
-
 class StepSyncEvent(db.Model):
     __tablename__ = 'step_sync_event'
     id = db.Column(db.Integer, primary_key=True)
     event_id = db.Column(db.String(80), unique=True, nullable=False, index=True)
     user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False, index=True)
     created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+
+# ======================
+# NUMBER FORMATTING HELPERS
+# ======================
+
+def format_compact_number(n, decimals=2):
+    """
+    Abbreviate large integers for display.
+
+    Examples:
+        999            -> "999"
+        1_500          -> "1.5K"
+        32_315         -> "32.32K"
+        1_000_000      -> "1M"
+        1_110_000      -> "1.11M"
+        1_500_000_000  -> "1.5B"
+        2_000_000_000_000 -> "2T"
+
+    Returns a string. Negative numbers keep their sign.
+    """
+    try:
+        n = float(n or 0)
+    except (TypeError, ValueError):
+        return "0"
+
+    sign = "-" if n < 0 else ""
+    n = abs(n)
+
+    for threshold, suffix in (
+        (1_000_000_000_000, "T"),
+        (1_000_000_000,     "B"),
+        (1_000_000,         "M"),
+        (1_000,             "K"),
+    ):
+        if n >= threshold:
+            value = n / threshold
+            # Trim trailing .0 so 1.0M -> "1M", but keep 1.11M
+            formatted = f"{value:.{decimals}f}".rstrip("0").rstrip(".")
+            return f"{sign}{formatted}{suffix}"
+
+    return f"{sign}{int(n)}"
+
+
+def format_metric(n, decimals=1):
+    """
+    Universal number formatter. Returns raw value, display string, and
+    comma-separated full string.
+
+    - Integers (steps, calories, counts)  → abbreviated: "32.3K", "1.5M", "2B"
+    - Floats (distances, etc.)            → preserved decimals: "11.43", "24.38"
+    """
+    try:
+        n = float(n or 0)
+    except (TypeError, ValueError):
+        n = 0.0
+
+    # Integers → use compact abbreviation
+    if n.is_integer():
+        raw = int(n)
+        return {
+            "value":   raw,
+            "display": format_compact_number(raw, decimals=decimals),
+            "full":    f"{raw:,}",
+        }
+
+    # Floats → preserve the decimals as given
+    rounded = round(n, 2)
+    return {
+        "value":   rounded,
+        "display": f"{rounded:.2f}",
+        "full":    f"{rounded:.2f}",
+    }
 
 def format_reel_duration(secs):
     secs = int(secs or 0)
@@ -398,78 +469,6 @@ def get_festival():
         # Host the GIF anywhere (S3, Imgur, your server's static folder, etc.)
         "gif_url": formatted_gif_url
     }), 200
-
-# ======================
-# NUMBER FORMATTING HELPERS
-# ======================
-
-def format_compact_number(n, decimals=2):
-    """
-    Abbreviate large integers for display.
-
-    Examples:
-        999            -> "999"
-        1_500          -> "1.5K"
-        32_315         -> "32.32K"
-        1_000_000      -> "1M"
-        1_110_000      -> "1.11M"
-        1_500_000_000  -> "1.5B"
-        2_000_000_000_000 -> "2T"
-
-    Returns a string. Negative numbers keep their sign.
-    """
-    try:
-        n = float(n or 0)
-    except (TypeError, ValueError):
-        return "0"
-
-    sign = "-" if n < 0 else ""
-    n = abs(n)
-
-    for threshold, suffix in (
-        (1_000_000_000_000, "T"),
-        (1_000_000_000,     "B"),
-        (1_000_000,         "M"),
-        (1_000,             "K"),
-    ):
-        if n >= threshold:
-            value = n / threshold
-            # Trim trailing .0 so 1.0M -> "1M", but keep 1.11M
-            formatted = f"{value:.{decimals}f}".rstrip("0").rstrip(".")
-            return f"{sign}{formatted}{suffix}"
-
-    return f"{sign}{int(n)}"
-
-
-def format_metric(n, decimals=1):
-    """
-    Universal number formatter. Returns raw value, display string, and
-    comma-separated full string.
-
-    - Integers (steps, calories, counts)  → abbreviated: "32.3K", "1.5M", "2B"
-    - Floats (distances, etc.)            → preserved decimals: "11.43", "24.38"
-    """
-    try:
-        n = float(n or 0)
-    except (TypeError, ValueError):
-        n = 0.0
-
-    # Integers → use compact abbreviation
-    if n.is_integer():
-        raw = int(n)
-        return {
-            "value":   raw,
-            "display": format_compact_number(raw, decimals=decimals),
-            "full":    f"{raw:,}",
-        }
-
-    # Floats → preserve the decimals as given
-    rounded = round(n, 2)
-    return {
-        "value":   rounded,
-        "display": f"{rounded:.2f}",
-        "full":    f"{rounded:.2f}",
-    }
 
 @app.before_request
 def _track_api_calls():
