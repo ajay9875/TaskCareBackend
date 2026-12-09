@@ -3523,11 +3523,17 @@ def upload_story():
         return jsonify({"error": f"You can have at most {MAX_ACTIVE_STORIES} active stories"}), 400
 
     f = request.files.get('file')
+    media_type = "image" # Default to image
+
     if f is not None and f.filename:
         ext = os.path.splitext(f.filename)[1].lower().lstrip('.')
         mime = (f.mimetype or '').lower()
+        
+        # 🚨 Check if it's a video
         if ext in VIDEO_EXTS or mime in ('video/mp4', 'video/quicktime'):
+            media_type = "video"
             return _save_video_story(uid, f, caption)
+            
         if ext not in ('jpg', 'jpeg', 'png') and mime not in ('image/jpeg', 'image/jpg', 'image/png'):
             return jsonify({"error": "Only PNG, JPG or JPEG images are allowed"}), 400
         data = f.read(MAX_STORY_IMAGE_BYTES + 1)
@@ -3566,7 +3572,6 @@ def upload_story():
         print(f"❌ story upload failed: {e}")
         return jsonify({"error": "Upload failed. Please try again."}), 502
 
-    # 🚨 FIXED BLOCK: Save story and send notifications
     try:
         new_story = Story(user_id=uid, file=name, caption=caption)
         db.session.add(new_story)
@@ -3594,21 +3599,26 @@ def upload_story():
                 
                 # 4. Send the notification
                 if tokens:
+                    # 🚨 DYNAMIC TEXT BASED ON MEDIA TYPE
+                    media_label = "Video" if media_type == "video" else "Photo"
+                    emoji = "🎥" if media_type == "video" else "📸"
+                    
                     send_expo_push(
                         tokens,
-                        title=f"New Story from {uploader_name}",
-                        body="Tap to view their story!",
+                        title=f"{emoji} New {media_label} Story from {uploader_name}",
+                        body=f"Tap to view {uploader_name}'s {media_type} story!",
                         data_payload={
                             "screen": "story",
-                            "user_id": uploader.id, # 🚨 CRITICAL: Pass the uploader's ID
-                            "name": uploader_name
+                            "user_id": uploader.id,
+                            "name": uploader_name,
+                            "media_type": media_type # 🚨 Tell frontend it's a video or image
                         }
                     )
-                    print(f"✅ Story push sent successfully to {len(tokens)} devices.")
+                    print(f"✅ {media_label} Story push sent to {len(tokens)} devices.")
                 else:
-                    print("⚠️ No push tokens found for teammates. They may not have registered for notifications yet.")
+                    print("⚠️ No push tokens found for teammates.")
             else:
-                print("⚠️ User is not in any teams. No one to notify.")
+                print("⚠️ User is not in any teams.")
                 
         except Exception as push_err:
             print(f"❌ Story push notification failed: {push_err}")
