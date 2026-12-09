@@ -3599,22 +3599,26 @@ def upload_story():
                 
                 # 4. Send the notification
                 if tokens:
-                    # 🚨 DYNAMIC TEXT BASED ON MEDIA TYPE
-                    media_label = "Video" if media_type == "video" else "Photo"
-                    emoji = "🎥" if media_type == "video" else "📸"
+                    # 🚨 SHORT & PUNCHY TEXT
+                    if media_type == "video":
+                        title_text = f"🎥 {uploader_name} posted a video"
+                        body_text = "Tap to watch their story now"
+                    else:
+                        title_text = f"📸 {uploader_name} posted a photo"
+                        body_text = "Tap to view their story now"
                     
                     send_expo_push(
                         tokens,
-                        title=f"{emoji} New {media_label} Story from {uploader_name}",
-                        body=f"Tap to view {uploader_name}'s {media_type} story!",
+                        title=title_text,
+                        body=body_text,
                         data_payload={
                             "screen": "story",
                             "user_id": uploader.id,
                             "name": uploader_name,
-                            "media_type": media_type # 🚨 Tell frontend it's a video or image
+                            "media_type": media_type
                         }
                     )
-                    print(f"✅ {media_label} Story push sent to {len(tokens)} devices.")
+                    print(f"✅ {media_type.capitalize()} Story push sent to {len(tokens)} devices.")
                 else:
                     print("⚠️ No push tokens found for teammates.")
             else:
@@ -3622,7 +3626,6 @@ def upload_story():
                 
         except Exception as push_err:
             print(f"❌ Story push notification failed: {push_err}")
-        # --- END PUSH NOTIFICATIONS ---
 
     except Exception as e:
         db.session.rollback()
