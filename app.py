@@ -3566,13 +3566,13 @@ def upload_story():
         print(f"❌ story upload failed: {e}")
         return jsonify({"error": "Upload failed. Please try again."}), 502
 
-    # ... existing code above ...
+    # 🚨 FIXED BLOCK: Save story and send notifications
     try:
         new_story = Story(user_id=uid, file=name, caption=caption)
         db.session.add(new_story)
         db.session.commit()
 
-        # 🚨 START: SEND PUSH NOTIFICATIONS TO TEAMMATES
+        # --- SEND PUSH NOTIFICATIONS TO TEAMMATES ---
         try:
             uploader = User.query.get(uid)
             uploader_name = uploader.name if uploader else "Someone"
@@ -3604,10 +3604,15 @@ def upload_story():
                             "name": uploader_name
                         }
                     )
+                    print(f"✅ Story push sent successfully to {len(tokens)} devices.")
+                else:
+                    print("⚠️ No push tokens found for teammates. They may not have registered for notifications yet.")
+            else:
+                print("⚠️ User is not in any teams. No one to notify.")
+                
         except Exception as push_err:
-            # We log the error but don't fail the story upload if push fails
             print(f"❌ Story push notification failed: {push_err}")
-        # 🚨 END: SEND PUSH NOTIFICATIONS
+        # --- END PUSH NOTIFICATIONS ---
 
     except Exception as e:
         db.session.rollback()
