@@ -3566,14 +3566,55 @@ def upload_story():
         print(f"❌ story upload failed: {e}")
         return jsonify({"error": "Upload failed. Please try again."}), 502
 
+    # ... existing code above ...
     try:
-        db.session.add(Story(user_id=uid, file=name, caption=caption))
+        new_story = Story(user_id=uid, file=name, caption=caption)
+        db.session.add(new_story)
         db.session.commit()
+
+        # 🚨 START: SEND PUSH NOTIFICATIONS TO TEAMMATES
+        try:
+            uploader = User.query.get(uid)
+            uploader_name = uploader.name if uploader else "Someone"
+            
+            # 1. Find all teams the uploader belongs to
+            my_team_ids = [tm.team_id for tm in TeamMember.query.filter_by(user_id=uid).all()]
+            
+            if my_team_ids:
+                # 2. Find all unique users in those teams (excluding the uploader)
+                teammates = TeamMember.query.filter(
+                    TeamMember.team_id.in_(my_team_ids), 
+                    TeamMember.user_id != uid
+                ).all()
+                
+                recipient_ids = list({m.user_id for m in teammates})
+                
+                # 3. Get their push tokens
+                tokens = [t.token for t in PushToken.query.filter(PushToken.user_id.in_(recipient_ids)).all()]
+                
+                # 4. Send the notification
+                if tokens:
+                    send_expo_push(
+                        tokens,
+                        title=f"New Story from {uploader_name}",
+                        body="Tap to view their story!",
+                        data_payload={
+                            "screen": "story",
+                            "user_id": uploader.id, # 🚨 CRITICAL: Pass the uploader's ID
+                            "name": uploader_name
+                        }
+                    )
+        except Exception as push_err:
+            # We log the error but don't fail the story upload if push fails
+            print(f"❌ Story push notification failed: {push_err}")
+        # 🚨 END: SEND PUSH NOTIFICATIONS
+
     except Exception as e:
         db.session.rollback()
         _remove_story_file(name)
         print(f"❌ story save failed: {e}")
         return jsonify({"error": "Could not save your story"}), 500
+        
     return jsonify({"status": "success"}), 201
 
 @app.route('/api/stories', methods=['GET'])
