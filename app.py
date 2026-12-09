@@ -51,6 +51,8 @@ app.config['SQLALCHEMY_ENGINE_OPTIONS'] = {
     'pool_pre_ping': True
 }
 
+app.config['MAX_CONTENT_LENGTH'] = 17 * 1024 * 1024
+
 """
 # At development
 app.config.update(
@@ -72,7 +74,7 @@ app.config.update(
 #app.config['MAX_CONTENT_LENGTH'] = 12 * 1024 * 1024  # 10 MB file + form overhead
 # TEMPORARY: effectively no limit for debugging. Put back to 12 MB when done.
 # 10 MB file + ~2 MB for multipart/form overhead
-app.config['MAX_CONTENT_LENGTH'] = 12 * 1024 * 1024
+app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024
 db = SQLAlchemy(app)
 
 migrate = Migrate(app, db)  # 🚀 Initialize Migrate with your app and db
@@ -3389,7 +3391,15 @@ def delete_avatar():
 STORY_PREFIX = 'stories/'
 STORY_TTL = timedelta(hours=24)
 MAX_ACTIVE_STORIES = 3
-STORY_NAME_RE = re.compile(r'^[a-f0-9]{32}\.jpg$')
+STORY_NAME_RE = re.compile(r'^[a-f0-9]{32}\.(jpg|mp4|mov)$')
+VIDEO_EXTS = {'mp4', 'mov'}
+MAX_VIDEO_BYTES = 10 * 1024 * 1024
+MAX_VIDEO_SECONDS = 30
+MAX_STORY_IMAGE_BYTES = 10 * 1024 * 1024
+
+def _story_ctype(name):
+    ext = name.rsplit('.', 1)[-1].lower()
+    return {'mp4': 'video/mp4', 'mov': 'video/quicktime'}.get(ext, 'image/jpeg')
 
 class Story(db.Model):
     __tablename__ = 'story'
@@ -3405,6 +3415,48 @@ class Story(db.Model):
     is_deleted = db.Column(db.Boolean, nullable=False, default=False)
 
     user = db.relationship('User', backref=db.backref('stories', lazy=True))
+
+def _save_video_story(uid, f, caption):
+    ext = os.path.splitext(f.filename or '')[1].lower().lstrip('.')
+    mime = (f.mimetype or '').lower()
+    if ext not in VIDEO_EXTS:
+        ext = {'video/mp4': 'mp4', 'video/quicktime': 'mov'}.get(mime, '')
+    if ext not in VIDEO_EXTS:
+        return jsonify({"error": "Only MP4 or MOV videos are allowed"}), 400
+
+    data = f.read(MAX_VIDEO_BYTES + 1)
+    if not data:
+        return jsonify({"error": "The video is empty"}), 400
+    if len(data) > MAX_VIDEO_BYTES:
+        return jsonify({"error": "Video too large (max 15 MB)"}), 413
+    if data[4:8] != b'ftyp':                      # real MP4/MOV signature
+        return jsonify({"error": "Invalid or unsupported video"}), 400
+
+    try:
+        duration = int(float(request.form.get('duration') or 0))
+    except (TypeError, ValueError):
+        duration = 0
+    if duration > MAX_VIDEO_SECONDS + 1:
+        return jsonify({"error": f"Video too long (max {MAX_VIDEO_SECONDS} seconds)"}), 400
+
+    name = f"{secrets.token_hex(16)}.{ext}"
+    try:
+        s3.upload_fileobj(io.BytesIO(data), B2_BUCKET, STORY_PREFIX + name,
+                          ExtraArgs={'ContentType': _story_ctype(name)})
+    except Exception as e:
+        print(f"❌ story video upload failed: {e}")
+        return jsonify({"error": "Upload failed. Please try again."}), 502
+
+    try:
+        db.session.add(Story(user_id=uid, file=name, caption=caption,
+                             media_type='video', duration_seconds=duration or None))
+        db.session.commit()
+    except Exception as e:
+        db.session.rollback()
+        _remove_story_file(name)
+        print(f"❌ story video save failed: {e}")
+        return jsonify({"error": "Could not save your story"}), 500
+    return jsonify({"status": "success"}), 201
 
 def _active_stories():
     return Story.query.filter(
@@ -3458,7 +3510,6 @@ def _load_views(story):
 @app.route('/api/stories', methods=['POST'])
 def upload_story():
     uid = session.get('user_id')
-    print(f"[story] hit uid={uid} ct={request.content_type!r} len={request.content_length}", flush=True)
     if not uid:
         return jsonify({"error": "Unauthorized"}), 401
 
@@ -3471,11 +3522,22 @@ def upload_story():
     if active >= MAX_ACTIVE_STORIES:
         return jsonify({"error": f"You can have at most {MAX_ACTIVE_STORIES} active stories"}), 400
 
-    data = _read_image_bytes()
+    f = request.files.get('file')
+    if f is not None and f.filename:
+        ext = os.path.splitext(f.filename)[1].lower().lstrip('.')
+        mime = (f.mimetype or '').lower()
+        if ext in VIDEO_EXTS or mime in ('video/mp4', 'video/quicktime'):
+            return _save_video_story(uid, f, caption)
+        if ext not in ('jpg', 'jpeg', 'png') and mime not in ('image/jpeg', 'image/jpg', 'image/png'):
+            return jsonify({"error": "Only PNG, JPG or JPEG images are allowed"}), 400
+        data = f.read(MAX_STORY_IMAGE_BYTES + 1)
+    else:
+        data = _read_image_bytes()          # old base64 clients still work
+
     if not data:
         return jsonify({"error": "No image received"}), 400
-    if len(data) > MAX_AVATAR_BYTES:
-        return jsonify({"error": "Image too large (max 5 MB)"}), 413
+    if len(data) > MAX_STORY_IMAGE_BYTES:
+        return jsonify({"error": "Image too large (max 10 MB)"}), 413
 
     try:
         img = Image.open(io.BytesIO(data))
@@ -3494,7 +3556,7 @@ def upload_story():
         img.save(out, 'JPEG', quality=80, optimize=True)
         out.seek(0)
     except (UnidentifiedImageError, ValueError, OSError, Image.DecompressionBombError):
-        return jsonify({"error": "Invalid or unsupported image. Use a JPG or PNG."}), 400
+        return jsonify({"error": "Invalid or unsupported image. Use PNG, JPG or JPEG."}), 400
 
     name = f"{secrets.token_hex(16)}.jpg"
     try:
