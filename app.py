@@ -3447,6 +3447,15 @@ def _remove_story_file(name):
         except Exception as e:
             print(f"❌ story delete failed: {e}")
 
+def _load_views(story):
+    try:
+        v = json.loads(story.viewed_by) if story.viewed_by else {}
+    except (ValueError, TypeError):
+        v = {}
+    if isinstance(v, list):                      # legacy format
+        v = {str(i): None for i in v}
+    return v if isinstance(v, dict) else {}
+
 @app.route('/api/stories', methods=['POST'])
 def upload_story():
     uid = session.get('user_id')
@@ -3545,6 +3554,8 @@ def list_stories():
                 "media_type": s.media_type or 'image',
                 "duration_seconds": s.duration_seconds,
                 "created_at": _iso_utc(s.created_at),
+                "seen": str(uid) in _load_views(s),
+                "views": len(_load_views(s)) if u.id == uid else None,
             } for s in items],
         }
 
@@ -3567,20 +3578,44 @@ def mark_story_viewed(story_id):
     story = Story.query.filter_by(id=story_id, is_deleted=False).first()
     if not story:
         return jsonify({"error": "Story not found"}), 404
-    if story.user_id != uid and not _share_a_team(uid, story.user_id):
+    if story.user_id == uid:
+        return jsonify({"status": "success"}), 200
+    if not _share_a_team(uid, story.user_id):
         return jsonify({"error": "Forbidden"}), 403
 
     try:
-        seen = json.loads(story.viewed_by) if story.viewed_by else []
-        if uid not in seen:
-            seen.append(uid)
-            story.viewed_by = json.dumps(seen)
+        views = _load_views(story)
+        if str(uid) not in views:
+            views[str(uid)] = _iso_utc(datetime.utcnow())
+            story.viewed_by = json.dumps(views)
             db.session.commit()
         return jsonify({"status": "success"}), 200
     except Exception as e:
         db.session.rollback()
         print(f"❌ mark viewed failed: {e}")
         return jsonify({"error": "Failed"}), 500
+
+@app.route('/api/stories/<int:story_id>/viewers', methods=['GET'])
+def story_viewers(story_id):
+    uid = session.get('user_id')
+    if not uid:
+        return jsonify({"error": "Unauthorized"}), 401
+    s = Story.query.filter_by(id=story_id, user_id=uid, is_deleted=False).first()
+    if not s:
+        return jsonify({"error": "Story not found"}), 404
+
+    views = _load_views(s)
+    ids = [int(k) for k in views if str(k).isdigit()]
+    users = {u.id: u for u in User.query.filter(User.id.in_(ids)).all()} if ids else {}
+    out = [{
+        "user_id": int(k),
+        "name": users[int(k)].name,
+        "avatar_url": _avatar_url(users[int(k)]),
+        "avatar_key": users[int(k)].avatar_file,
+        "viewed_at": t,
+    } for k, t in views.items() if str(k).isdigit() and int(k) in users]
+    out.sort(key=lambda x: x["viewed_at"] or "", reverse=True)
+    return jsonify({"status": "success", "viewers": out}), 200
     
 @app.route('/api/stories/<int:story_id>', methods=['DELETE'])
 def delete_story(story_id):
