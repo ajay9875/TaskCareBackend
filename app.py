@@ -810,7 +810,12 @@ def dm_list():
 
         out.append({
             "team_id": team.id,
-            "other": {"id": other.id, "name": other.name},
+            "other": {
+                "id": other.id, 
+                "name": other.name,
+                "avatar_url": _avatar_url(other),      # <--- ADD THIS
+                "avatar_key": other.avatar_file,       # <--- ADD THIS
+            },
             "last_message": preview,
             "last_from_me": last.user_id == uid,
             "last_at": _iso_utc(last.created_at),
@@ -820,7 +825,6 @@ def dm_list():
 
     out.sort(key=lambda x: x["last_id"], reverse=True)
     return jsonify({"status": "success", "chats": out}), 200
-
 
 # ── TEAM CHAT ──────────────────────────────────────────────
 import re
