@@ -1600,6 +1600,8 @@ def _build_user_history_payload(target_user: User):
             "target_steps": target_user.target_steps or 5000,
             "status_state": status_state,
             "status_label": status_label,
+            "avatar_url": _avatar_url(target_user),      # <--- ADD THIS
+            "avatar_key": target_user.avatar_file,
         },
         "history": history_data,
         "summary": summary,
