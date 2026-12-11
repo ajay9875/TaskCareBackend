@@ -1110,18 +1110,21 @@ def get_team_messages(team_id):
       (none)        -> latest page (initial load)
       ?before=<id>  -> older page
       ?since=<id>   -> new messages, plus edited/deleted ones since ?sync=<server_utc>
+    Always returns other_read_id: the highest message id read by the other member(s).
     """
     if 'user_id' not in session:
         return jsonify({"error": "Unauthorized"}), 401
 
+    uid = session['user_id']
+
     membership = TeamMember.query.filter_by(
-        user_id=session['user_id'], team_id=team_id
+        user_id=uid, team_id=team_id
     ).first()
     if not membership:
         return jsonify({"error": "You are not in this team"}), 403
 
     server_utc = datetime.utcnow()           # taken BEFORE queries so no change is missed
-    mark_presence(team_id, session['user_id'])
+    mark_presence(team_id, uid)
 
     since_id = request.args.get('since', type=int)
     before_id = request.args.get('before', type=int)
@@ -1137,12 +1140,12 @@ def get_team_messages(team_id):
                 .order_by(TeamMessage.id.desc()).limit(page + 1).all())
         has_more = len(rows) > page
         msgs = list(reversed(rows[:page]))
-    
+
     elif since_id is not None:
         msgs = (TeamMessage.query
                 .filter(TeamMessage.team_id == team_id, TeamMessage.id > since_id)
                 .order_by(TeamMessage.id.asc()).limit(200).all())
-        
+
         if sync_dt:
             ch = (TeamMessage.query
                   .filter(TeamMessage.team_id == team_id,
@@ -1150,32 +1153,7 @@ def get_team_messages(team_id):
                           or_(TeamMessage.edited_at > sync_dt,
                               TeamMessage.deleted_at > sync_dt))
                   .order_by(TeamMessage.id.asc()).limit(200).all())
-            changed = _serialize_messages(ch, session['user_id'], team_id)
-
-        # ✅ NEW: Check if the other person just read our messages
-        # We find my unread messages that are now <= other person's last_read_id
-        other_memberships = TeamMember.query.filter(
-            TeamMember.team_id == team_id, 
-            TeamMember.user_id != session['user_id']
-        ).all()
-        
-        max_read = 0
-        if other_memberships:
-            max_read = max((m.last_read_id or 0) for m in other_memberships)
-
-        if max_read > 0:
-            # Get my messages that are read but weren't in the previous poll
-            read_msgs = (TeamMessage.query
-                         .filter(TeamMessage.team_id == team_id,
-                                 TeamMessage.user_id == session['user_id'],
-                                 TeamMessage.id <= max_read,
-                                 TeamMessage.id > (last_read_ref or 0))
-                         .order_by(TeamMessage.id.asc()).all())
-            
-            if read_msgs:
-                # Append these to the changed list so the frontend updates the ticks
-                changed.extend(_serialize_messages(read_msgs, session['user_id'], team_id))
-                last_read_ref = max_read
+            changed = _serialize_messages(ch, uid, team_id)
 
     else:
         rows = (TeamMessage.query.filter_by(team_id=team_id)
@@ -1183,7 +1161,7 @@ def get_team_messages(team_id):
         has_more = len(rows) > page
         msgs = list(reversed(rows[:page]))
 
-    out = _serialize_messages(msgs, session['user_id'], team_id)
+    out = _serialize_messages(msgs, uid, team_id)
 
     # Mark as read (initial load and polling, not "load older")
     if not before_id and msgs:
@@ -1199,35 +1177,32 @@ def get_team_messages(team_id):
     now_ts = time.time()
     bucket = TEAM_TYPING_STATE.get(team_id, {})
     typing_users, expired_ids = [], []
-    for uid, (uname, exp) in bucket.items():
+    for t_uid, (uname, exp) in bucket.items():
         if exp > now_ts:
-            typing_users.append({"user_id": uid, "name": uname})
+            typing_users.append({"user_id": t_uid, "name": uname})
         else:
-            expired_ids.append(uid)
-    for uid in expired_ids:
-        bucket.pop(uid, None)
+            expired_ids.append(t_uid)
+    for t_uid in expired_ids:
+        bucket.pop(t_uid, None)
 
     online_ids = sorted(viewing_user_ids(team_id))
 
-    # ✅ NEW: Generate real-time read updates for my messages
+    # Highest message id the other member(s) have read.
+    # The app turns every one of my messages with id <= this value blue.
     other_memberships = TeamMember.query.filter(
-        TeamMember.team_id == team_id, 
-        TeamMember.user_id != session['user_id']
+        TeamMember.team_id == team_id,
+        TeamMember.user_id != uid
     ).all()
-    max_read = max((m.last_read_id or 0) for m in other_memberships) if other_memberships else 0
-    
-    read_updates = []
-    for m in msgs:
-        if m.user_id == session['user_id']:
-            # Only send an update if the status is currently True (blue tick)
-            if m.id <= max_read:
-                read_updates.append({"id": m.id, "read": True})
+    other_read_id = (
+        max((m.last_read_id or 0) for m in other_memberships)
+        if other_memberships else 0
+    )
 
     return jsonify({
         "status": "success",
         "messages": out,
         "changed": changed,
-        "read_updates": read_updates, # ✅ Send this to the frontend
+        "other_read_id": other_read_id,
         "has_more": has_more,
         "typing_users": typing_users,
         "online_user_ids": online_ids,
@@ -1235,6 +1210,24 @@ def get_team_messages(team_id):
         "server_utc": server_utc.isoformat(),
         "server_now": now_ist_naive().isoformat() + "+05:30",
     }), 200
+
+@app.route('/api/teams/<int:team_id>/read', methods=['POST'])
+def mark_team_read(team_id):
+    uid = session.get('user_id')
+    if not uid:
+        return jsonify({"error": "Unauthorized"}), 401
+    m = TeamMember.query.filter_by(team_id=team_id, user_id=uid).first()
+    if not m:
+        return jsonify({"error": "Forbidden"}), 403
+    last = db.session.query(db.func.max(TeamMessage.id)).filter(
+        TeamMessage.team_id == team_id).scalar() or 0
+    try:
+        if last > (m.last_read_id or 0):
+            m.last_read_id = last
+            db.session.commit()
+    except Exception:
+        db.session.rollback()
+    return jsonify({"status": "success"}), 200
 
 def build_push_preview(text, limit=100):
     """Single-line, trimmed preview for a notification body."""
