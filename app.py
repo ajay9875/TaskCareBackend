@@ -981,7 +981,7 @@ def _purge_team(team):
         _remove_chat_file(f)
 
 # ---------- serializer ----------
-def _serialize_messages(msgs):
+def _serialize_messages(msgs, current_user_id=None, team_id=None):
     if not msgs:
         return []
 
@@ -1003,16 +1003,15 @@ def _serialize_messages(msgs):
 
     users = {u.id: u for u in User.query.filter(User.id.in_(user_ids)).all()}
 
-    # ✅ NEW: Find the max read ID of ALL OTHER members in this team
-    # This tells us if the message has been seen by the other person
-    other_memberships = TeamMember.query.filter(
-        TeamMember.team_id == team_id, 
-        TeamMember.user_id != current_user_id
-    ).all()
-    
+    # ✅ NEW: Safely calculate max read ID by others
     max_read_id_by_other = 0
-    if other_memberships:
-        max_read_id_by_other = max((m.last_read_id or 0) for m in other_memberships)
+    if current_user_id and team_id:
+        other_memberships = TeamMember.query.filter(
+            TeamMember.team_id == team_id, 
+            TeamMember.user_id != current_user_id
+        ).all()
+        if other_memberships:
+            max_read_id_by_other = max((m.last_read_id or 0) for m in other_memberships)
 
     out = []
     for m in msgs:
@@ -1053,7 +1052,8 @@ def _serialize_messages(msgs):
                 {"user_id": i, "name": users[i].name}
                 for i in parsed[m.id] if i in users
             ],
-            "read_by_other": m.id <= max_read_id_by_other, 
+            # ✅ NEW: Read status
+            "read_by_other": m.id <= max_read_id_by_other,
         })
     return out
 
@@ -1368,9 +1368,9 @@ def post_team_message(team_id):
 
         return jsonify({
             "status": "success",
-            "message": _serialize_messages([msg])[0],
+            "message": _serialize_messages([msg], sender_id, team_id)[0],
         }), 201
-
+    
     except Exception as e:
         db.session.rollback()
         if attachment:
@@ -1410,7 +1410,7 @@ def edit_team_message(team_id, message_id):
                 msg.mentions = json.dumps(ids) if ids else None
             msg.edited_at = datetime.utcnow()
             db.session.commit()
-        return jsonify({"status": "success", "message": _serialize_messages([msg])[0]}), 200
+        return jsonify({"status": "success", "message": _serialize_messages([msg], uid, team_id)[0]}), 200
     except Exception as e:
         db.session.rollback()
         print(f"❌ Edit message failed: {e}")
