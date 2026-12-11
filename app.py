@@ -3390,7 +3390,7 @@ def delete_avatar():
 # ======================
 STORY_PREFIX = 'stories/'
 STORY_TTL = timedelta(hours=24)
-MAX_ACTIVE_STORIES = 3
+MAX_ACTIVE_STORIES = 5
 STORY_NAME_RE = re.compile(r'^[a-f0-9]{32}\.(jpg|mp4|mov)$')
 VIDEO_EXTS = {'mp4', 'mov'}
 MAX_VIDEO_BYTES = 10 * 1024 * 1024
@@ -3474,9 +3474,11 @@ def _purge_expired_stories():
         db.session.commit()
         for f in files:
             _remove_story_file(f)
+        return len(files)
     except Exception as e:
         db.session.rollback()
         print(f"❌ story purge failed: {e}")
+        return 0
 
 def _story_url(name):
     if not name or not STORY_NAME_RE.match(name):
@@ -3507,11 +3509,79 @@ def _load_views(story):
         v = {str(i): None for i in v}
     return v if isinstance(v, dict) else {}
 
+# ---------- automatic Backblaze cleanup (runs when someone uploads a story) ----------
+STORY_CLEANUP_INTERVAL = 600                 # at most once per 10 min per worker
+STORY_ORPHAN_GRACE = timedelta(hours=1)      # never touch files newer than this
+STORY_CLEANUP_MAX_DELETES = 500              # cap per run
+_story_cleanup_lock = threading.Lock()
+_story_cleanup_last = 0.0
+
+def _cleanup_story_storage():
+    """
+    1. Purge expired story rows (and their files).
+    2. Compare files in B2 under stories/ with rows in the DB.
+    3. Permanently delete every B2 file/version that has no DB row.
+    """
+    global _story_cleanup_last
+    if not _story_cleanup_lock.acquire(blocking=False):
+        return                                   # another cleanup is running
+    try:
+        if time.time() - _story_cleanup_last < STORY_CLEANUP_INTERVAL:
+            return
+        _story_cleanup_last = time.time()
+
+        with app.app_context():
+            try:
+                # 1) expired rows
+                for _ in range(20):
+                    if _purge_expired_stories() == 0:
+                        break
+
+                # 2) what the DB still needs
+                keep = {f for (f,) in db.session.query(Story.file).all()}
+
+                # 3) everything in B2 under stories/ (live files, old versions, hide markers)
+                entries = []
+                paginator = s3.get_paginator('list_object_versions')
+                for page in paginator.paginate(Bucket=B2_BUCKET, Prefix=STORY_PREFIX):
+                    entries.extend(page.get('Versions') or [])
+                    entries.extend(page.get('DeleteMarkers') or [])
+
+                b2_names = {x['Key'][len(STORY_PREFIX):] for x in entries}
+                print(f"[story-cleanup] files in B2={len(b2_names)} rows in DB={len(keep)}", flush=True)
+
+                # 4) delete the ones with no DB row
+                cutoff = datetime.now(ZoneInfo("UTC")) - STORY_ORPHAN_GRACE
+                deleted = 0
+                for x in entries:
+                    name = x['Key'][len(STORY_PREFIX):]
+                    if name in keep or not STORY_NAME_RE.match(name):
+                        continue
+                    if x['LastModified'] > cutoff:       # maybe an upload still in progress
+                        continue
+                    if deleted >= STORY_CLEANUP_MAX_DELETES:
+                        break
+                    try:
+                        s3.delete_object(Bucket=B2_BUCKET, Key=x['Key'],
+                                         VersionId=x['VersionId'])
+                        deleted += 1
+                    except Exception as err:
+                        print(f"❌ story cleanup delete failed for {x['Key']}: {err}")
+                print(f"[story-cleanup] permanently deleted {deleted} orphan file version(s)", flush=True)
+            except Exception as err:
+                print(f"❌ story cleanup failed: {err}")
+            finally:
+                db.session.remove()
+    finally:
+        _story_cleanup_lock.release()
+
 @app.route('/api/stories', methods=['POST'])
 def upload_story():
     uid = session.get('user_id')
     if not uid:
         return jsonify({"error": "Unauthorized"}), 401
+
+    threading.Thread(target=_cleanup_story_storage, daemon=True).start()
 
     j = request.get_json(silent=True) or {}
     caption = ((request.form.get('caption') or j.get('caption') or '')).strip()[:200] or None
