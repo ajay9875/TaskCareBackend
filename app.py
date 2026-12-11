@@ -3715,6 +3715,100 @@ def mark_story_viewed(story_id):
         print(f"❌ mark viewed failed: {e}")
         return jsonify({"error": "Failed"}), 500
 
+MAX_STORY_REPLY_CHARS = 500
+
+def _get_or_create_dm(uid, other_id):
+    """Returns (team, error). Same logic as dm_start."""
+    key = f"{min(uid, other_id)}_{max(uid, other_id)}"
+    team = Team.query.filter_by(dm_key=key).first()
+    if team:
+        return team, None
+    try:
+        team = Team(name="Direct", created_by=uid, is_direct=True, dm_key=key)
+        db.session.add(team)
+        db.session.flush()
+        db.session.add(TeamMember(team_id=team.id, user_id=uid, role='member'))
+        db.session.add(TeamMember(team_id=team.id, user_id=other_id, role='member'))
+        db.session.commit()
+        return team, None
+    except IntegrityError:           # the other person created it first
+        db.session.rollback()
+        return Team.query.filter_by(dm_key=key).first(), None
+    except Exception as e:
+        db.session.rollback()
+        print(f"❌ story DM create failed: {e}")
+        return None, "Could not start chat"
+
+
+@app.route('/api/stories/<int:story_id>/reply', methods=['POST'])
+def reply_to_story(story_id):
+    uid = session.get('user_id')
+    if not uid:
+        return jsonify({"error": "Unauthorized"}), 401
+
+    story = _active_stories().filter(Story.id == story_id).first()
+    if not story:
+        return jsonify({"error": "This story is no longer available"}), 404
+    if story.user_id == uid:
+        return jsonify({"error": "You can't reply to your own story"}), 400
+    if not _share_a_team(uid, story.user_id):
+        return jsonify({"error": "Forbidden"}), 403
+
+    data = request.get_json(silent=True) or {}
+    text = (data.get('text') or '').strip()
+    reaction = (data.get('reaction') or '').strip()
+
+    if reaction:
+        if len(reaction) > 8:
+            return jsonify({"error": "Invalid reaction"}), 400
+        body = f"{reaction} Reacted to your story"
+        push_body_tail = f"reacted {reaction} to your story"
+    elif text:
+        if len(text) > MAX_STORY_REPLY_CHARS:
+            return jsonify({"error": f"Reply too long (max {MAX_STORY_REPLY_CHARS} chars)"}), 400
+        body = f"↩️ Replied to your story: {text}"
+        push_body_tail = f"replied to your story: {text}"
+    else:
+        return jsonify({"error": "Reply cannot be empty"}), 400
+
+    team, err = _get_or_create_dm(uid, story.user_id)
+    if err or not team:
+        return jsonify({"error": err or "Could not start chat"}), 500
+
+    sender = User.query.get(uid)
+    try:
+        msg = TeamMessage(team_id=team.id, user_id=uid, body=body)
+        db.session.add(msg)
+        db.session.commit()
+    except Exception as e:
+        db.session.rollback()
+        print(f"❌ story reply save failed: {e}")
+        return jsonify({"error": "Send failed"}), 500
+
+    # ---- push to the story author (skip if they're viewing this chat) ----
+    try:
+        if story.user_id not in viewing_user_ids(team.id):
+            tokens = [t.token for t in
+                      PushToken.query.filter_by(user_id=story.user_id).all()]
+            if tokens:
+                sender_name = sender.name if sender else "Someone"
+                send_expo_push(
+                    tokens,
+                    title=sender_name,
+                    body=build_push_preview(push_body_tail, limit=120),
+                    data_payload={
+                        "screen": "team-chat",
+                        "team_id": team.id,
+                        "message_id": msg.id,
+                        "dm": True,
+                        "name": sender_name,   # DM: receiver sees the sender's name
+                    },
+                )
+    except Exception as push_err:
+        print(f"❌ Story reply push failed: {push_err}")
+
+    return jsonify({"status": "success", "team_id": team.id}), 201
+
 @app.route('/api/stories/<int:story_id>/viewers', methods=['GET'])
 def story_viewers(story_id):
     uid = session.get('user_id')
