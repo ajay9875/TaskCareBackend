@@ -803,19 +803,25 @@ def dm_list():
             TeamMessage.deleted_at.is_(None),
         ).count()
 
+        # ✅ NEW: Check if the OTHER person has read our last message
+        last_read_by_other = False
+        if last.user_id == uid:  # Only matters if I sent the last message
+            last_read_by_other = (other_m.last_read_id or 0) >= last.id
+
         out.append({
             "team_id": team.id,
             "other": {
                 "id": other.id, 
                 "name": other.name,
-                "avatar_url": _avatar_url(other),      # <--- ADD THIS
-                "avatar_key": other.avatar_file,       # <--- ADD THIS
+                "avatar_url": _avatar_url(other),
+                "avatar_key": other.avatar_file,
             },
             "last_message": preview,
             "last_from_me": last.user_id == uid,
             "last_at": _iso_utc(last.created_at),
             "last_id": last.id,
             "unread": unread,
+            "last_read_by_other": last_read_by_other, # ✅ ADD THIS
         })
 
     out.sort(key=lambda x: x["last_id"], reverse=True)
@@ -997,6 +1003,17 @@ def _serialize_messages(msgs):
 
     users = {u.id: u for u in User.query.filter(User.id.in_(user_ids)).all()}
 
+    # ✅ NEW: Find the max read ID of ALL OTHER members in this team
+    # This tells us if the message has been seen by the other person
+    other_memberships = TeamMember.query.filter(
+        TeamMember.team_id == team_id, 
+        TeamMember.user_id != current_user_id
+    ).all()
+    
+    max_read_id_by_other = 0
+    if other_memberships:
+        max_read_id_by_other = max((m.last_read_id or 0) for m in other_memberships)
+
     out = []
     for m in msgs:
         deleted = m.deleted_at is not None
@@ -1036,6 +1053,7 @@ def _serialize_messages(msgs):
                 {"user_id": i, "name": users[i].name}
                 for i in parsed[m.id] if i in users
             ],
+            "read_by_other": m.id <= max_read_id_by_other, 
         })
     return out
 
@@ -1130,14 +1148,15 @@ def get_team_messages(team_id):
                           or_(TeamMessage.edited_at > sync_dt,
                               TeamMessage.deleted_at > sync_dt))
                   .order_by(TeamMessage.id.asc()).limit(200).all())
-            changed = _serialize_messages(ch)
+            changed = _serialize_messages(ch, session['user_id'], team_id)
+
     else:
         rows = (TeamMessage.query.filter_by(team_id=team_id)
                 .order_by(TeamMessage.id.desc()).limit(page + 1).all())
         has_more = len(rows) > page
         msgs = list(reversed(rows[:page]))
 
-    out = _serialize_messages(msgs)
+    out = _serialize_messages(msgs, session['user_id'], team_id)
 
     # Mark as read (initial load and polling, not "load older")
     if not before_id and msgs:
