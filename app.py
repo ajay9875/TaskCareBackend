@@ -1137,10 +1137,12 @@ def get_team_messages(team_id):
                 .order_by(TeamMessage.id.desc()).limit(page + 1).all())
         has_more = len(rows) > page
         msgs = list(reversed(rows[:page]))
+    
     elif since_id is not None:
         msgs = (TeamMessage.query
                 .filter(TeamMessage.team_id == team_id, TeamMessage.id > since_id)
                 .order_by(TeamMessage.id.asc()).limit(200).all())
+        
         if sync_dt:
             ch = (TeamMessage.query
                   .filter(TeamMessage.team_id == team_id,
@@ -1149,6 +1151,31 @@ def get_team_messages(team_id):
                               TeamMessage.deleted_at > sync_dt))
                   .order_by(TeamMessage.id.asc()).limit(200).all())
             changed = _serialize_messages(ch, session['user_id'], team_id)
+
+        # ✅ NEW: Check if the other person just read our messages
+        # We find my unread messages that are now <= other person's last_read_id
+        other_memberships = TeamMember.query.filter(
+            TeamMember.team_id == team_id, 
+            TeamMember.user_id != session['user_id']
+        ).all()
+        
+        max_read = 0
+        if other_memberships:
+            max_read = max((m.last_read_id or 0) for m in other_memberships)
+
+        if max_read > 0:
+            # Get my messages that are read but weren't in the previous poll
+            read_msgs = (TeamMessage.query
+                         .filter(TeamMessage.team_id == team_id,
+                                 TeamMessage.user_id == session['user_id'],
+                                 TeamMessage.id <= max_read,
+                                 TeamMessage.id > (last_read_ref or 0))
+                         .order_by(TeamMessage.id.asc()).all())
+            
+            if read_msgs:
+                # Append these to the changed list so the frontend updates the ticks
+                changed.extend(_serialize_messages(read_msgs, session['user_id'], team_id))
+                last_read_ref = max_read
 
     else:
         rows = (TeamMessage.query.filter_by(team_id=team_id)
@@ -1182,10 +1209,25 @@ def get_team_messages(team_id):
 
     online_ids = sorted(viewing_user_ids(team_id))
 
+    # ✅ NEW: Generate real-time read updates for my messages
+    other_memberships = TeamMember.query.filter(
+        TeamMember.team_id == team_id, 
+        TeamMember.user_id != session['user_id']
+    ).all()
+    max_read = max((m.last_read_id or 0) for m in other_memberships) if other_memberships else 0
+    
+    read_updates = []
+    for m in msgs:
+        if m.user_id == session['user_id']:
+            # Only send an update if the status is currently True (blue tick)
+            if m.id <= max_read:
+                read_updates.append({"id": m.id, "read": True})
+
     return jsonify({
         "status": "success",
         "messages": out,
         "changed": changed,
+        "read_updates": read_updates, # ✅ Send this to the frontend
         "has_more": has_more,
         "typing_users": typing_users,
         "online_user_ids": online_ids,
