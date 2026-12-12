@@ -620,6 +620,82 @@ def superadmin_delete_team(team_id):
         print(f"❌ Delete team failed: {e}")
         return jsonify({"status": "error", "message": "Delete failed"}), 500
 
+@app.route('/api/teams/<int:team_id>/leaderboard', methods=['GET'])
+def team_leaderboard(team_id):
+    if 'user_id' not in session:
+        return jsonify({"error": "Unauthorized"}), 401
+
+    # Verify membership
+    if not TeamMember.query.filter_by(team_id=team_id, user_id=session['user_id']).first():
+        return jsonify({"error": "You are not in this team"}), 403
+
+    now = datetime.now(IST)
+    today = now.date()
+    start_of_month = today.replace(day=1)
+
+    # Get all members in this team
+    members = TeamMember.query.filter_by(team_id=team_id).all()
+    user_ids = [m.user_id for m in members]
+    
+    users = {u.id: u for u in User.query.filter(User.id.in_(user_ids)).all()}
+
+    # ---- CALCULATE DAILY WINNER ----
+    # Get today's steps for all members in this team
+    today_logs = StepLog.query.filter(
+        StepLog.user_id.in_(user_ids),
+        StepLog.date == today
+    ).all()
+
+    daily_stats = []
+    for log in today_logs:
+        total_steps = (log.walking_steps or 0) + (log.treadmill_steps or 0)
+        u = users.get(log.user_id)
+        if u:
+            daily_stats.append({
+                "user_id": u.id,
+                "name": u.name,
+                "avatar_url": _avatar_url(u), # assuming you have this helper
+                "avatar_key": u.avatar_file,
+                "steps": total_steps
+            })
+    
+    # Sort by steps descending
+    daily_stats.sort(key=lambda x: x["steps"], reverse=True)
+    daily_winner = daily_stats[0] if daily_stats and daily_stats[0]["steps"] > 0 else None
+
+    # ---- CALCULATE MONTHLY WINNER ----
+    # Get all steps from the 1st of the month until today
+    monthly_logs = db.session.query(
+        StepLog.user_id,
+        db.func.sum(StepLog.walking_steps + StepLog.treadmill_steps).label('total_steps')
+    ).filter(
+        StepLog.user_id.in_(user_ids),
+        StepLog.date >= start_of_month
+    ).group_by(StepLog.user_id).all()
+
+    monthly_stats = []
+    for row in monthly_logs:
+        u = users.get(row.user_id)
+        if u:
+            monthly_stats.append({
+                "user_id": u.id,
+                "name": u.name,
+                "avatar_url": _avatar_url(u),
+                "avatar_key": u.avatar_file,
+                "steps": row.total_steps or 0
+            })
+            
+    monthly_stats.sort(key=lambda x: x["steps"], reverse=True)
+    monthly_winner = monthly_stats[0] if monthly_stats and monthly_stats[0]["steps"] > 0 else None
+
+    return jsonify({
+        "status": "success",
+        "daily_winner": daily_winner,
+        "monthly_winner": monthly_winner,
+        "daily_leaderboard": daily_stats,
+        "monthly_leaderboard": monthly_stats,
+    }), 200
+
 # --- TEAM MANAGEMENT ROUTES ---
 
 MAX_TEAMS_PER_USER = 10
