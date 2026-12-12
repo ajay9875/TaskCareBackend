@@ -654,6 +654,7 @@ def team_leaderboard(team_id):
             daily_stats.append({
                 "user_id": u.id,
                 "name": u.name,
+                "email": u.email,
                 "avatar_url": _avatar_url(u), # assuming you have this helper
                 "avatar_key": u.avatar_file,
                 "steps": total_steps
@@ -680,6 +681,7 @@ def team_leaderboard(team_id):
             monthly_stats.append({
                 "user_id": u.id,
                 "name": u.name,
+                "email": u.email,
                 "avatar_url": _avatar_url(u),
                 "avatar_key": u.avatar_file,
                 "steps": row.total_steps or 0
