@@ -629,66 +629,66 @@ def team_leaderboard(team_id):
     if not TeamMember.query.filter_by(team_id=team_id, user_id=session['user_id']).first():
         return jsonify({"error": "You are not in this team"}), 403
 
-    now = datetime.now(IST)
-    today = now.date()
+    today = datetime.now(IST).date()
     start_of_month = today.replace(day=1)
 
-    # Get all members in this team
     members = TeamMember.query.filter_by(team_id=team_id).all()
     user_ids = [m.user_id for m in members]
-    
     users = {u.id: u for u in User.query.filter(User.id.in_(user_ids)).all()}
 
-    # ---- CALCULATE DAILY WINNER ----
-    # Get today's steps for all members in this team
-    today_logs = StepLog.query.filter(
+    # One query for the whole month: {date: {user_id: steps}}
+    logs = StepLog.query.filter(
         StepLog.user_id.in_(user_ids),
-        StepLog.date == today
+        StepLog.date >= start_of_month,
+        StepLog.date <= today,
     ).all()
+    by_day = {}
+    for l in logs:
+        day = by_day.setdefault(l.date, {})
+        day[l.user_id] = day.get(l.user_id, 0) + (l.walking_steps or 0)
+        
+    def entry(uid, steps, **extra):
+        u = users[uid]
+        return {
+            "user_id": u.id,
+            "name": u.name,
+            "email": u.email,
+            "avatar_url": _avatar_url(u),
+            "avatar_key": u.avatar_file,
+            "steps": steps,
+            **extra,
+        }
 
-    daily_stats = []
-    for log in today_logs:
-        total_steps = (log.walking_steps or 0) + (log.treadmill_steps or 0)
-        u = users.get(log.user_id)
-        if u:
-            daily_stats.append({
-                "user_id": u.id,
-                "name": u.name,
-                "email": u.email,
-                "avatar_url": _avatar_url(u), # assuming you have this helper
-                "avatar_key": u.avatar_file,
-                "steps": total_steps
-            })
-    
-    # Sort by steps descending
-    daily_stats.sort(key=lambda x: x["steps"], reverse=True)
+    # ---- DAILY ----
+    today_steps = by_day.get(today, {})
+    daily_stats = [entry(uid, today_steps.get(uid, 0)) for uid in user_ids if uid in users]
+    daily_stats.sort(key=lambda x: (-x["steps"], x["name"].lower()))
     daily_winner = daily_stats[0] if daily_stats and daily_stats[0]["steps"] > 0 else None
 
-    # ---- CALCULATE MONTHLY WINNER ----
-    # Get all steps from the 1st of the month until today
-    monthly_logs = db.session.query(
-        StepLog.user_id,
-        db.func.sum(StepLog.walking_steps + StepLog.treadmill_steps).label('total_steps')
-    ).filter(
-        StepLog.user_id.in_(user_ids),
-        StepLog.date >= start_of_month
-    ).group_by(StepLog.user_id).all()
+    # ---- MONTHLY: count 1st-place days ----
+    first_places = {uid: 0 for uid in user_ids}
+    totals = {uid: 0 for uid in user_ids}
+    for day, per_user in by_day.items():
+        for uid, s in per_user.items():
+            totals[uid] = totals.get(uid, 0) + s
+        top = max(per_user.values(), default=0)
+        if top > 0:
+            for uid, s in per_user.items():
+                if s == top:                    # ties share the 1st rank
+                    first_places[uid] += 1
 
-    monthly_stats = []
-    for row in monthly_logs:
-        u = users.get(row.user_id)
-        if u:
-            monthly_stats.append({
-                "user_id": u.id,
-                "name": u.name,
-                "email": u.email,
-                "avatar_url": _avatar_url(u),
-                "avatar_key": u.avatar_file,
-                "steps": row.total_steps or 0
-            })
-            
-    monthly_stats.sort(key=lambda x: x["steps"], reverse=True)
-    monthly_winner = monthly_stats[0] if monthly_stats and monthly_stats[0]["steps"] > 0 else None
+    monthly_stats = [
+        entry(uid, totals.get(uid, 0), first_places=first_places.get(uid, 0))
+        for uid in user_ids if uid in users
+    ]
+    monthly_stats.sort(key=lambda x: (-x["steps"], x["name"].lower()))
+
+    # Winner = most 1st-place days, tie-break by total steps
+    contenders = [e for e in monthly_stats if e["first_places"] > 0]
+    monthly_winner = (
+        max(contenders, key=lambda e: (e["first_places"], e["steps"]))
+        if contenders else None
+    )
 
     return jsonify({
         "status": "success",
