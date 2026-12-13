@@ -71,10 +71,10 @@ app.config.update(
     PERMANENT_SESSION_LIFETIME=timedelta(days=400)   # 👈 Maximum browser limit
 )
 
-#app.config['MAX_CONTENT_LENGTH'] = 12 * 1024 * 1024  # 10 MB file + form overhead
+#app.config['MAX_CONTENT_LENGTH'] = 12 * 1024 * 1024  # 20 MB file + form overhead
 # TEMPORARY: effectively no limit for debugging. Put back to 12 MB when done.
 # 10 MB file + ~2 MB for multipart/form overhead
-app.config['MAX_CONTENT_LENGTH'] = 16 * 1024 * 1024
+app.config['MAX_CONTENT_LENGTH'] = 30 * 1024 * 1024
 db = SQLAlchemy(app)
 
 migrate = Migrate(app, db)  # 🚀 Initialize Migrate with your app and db
