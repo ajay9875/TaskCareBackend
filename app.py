@@ -5169,8 +5169,8 @@ def send_periodic_step_pushes():
         start_time = time.time() # ⏱️ Start the timer
         now_ist = datetime.now(IST)
 
-        # Only run between 4 AM and 10 PM
-        if not (4 <= now_ist.hour <= 22):
+        # Only run between 4 AM and 12 PM
+        if not (4 <= now_ist.hour <= 23):
             print(f"⏸ Outside active window (hour={now_ist.hour}). No pushes sent.")
             return "Message: Outside active window."
 
