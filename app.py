@@ -661,6 +661,13 @@ def team_leaderboard(team_id):
     daily_stats.sort(key=lambda x: (-x["steps"], x["name"].lower()))
     daily_winner = daily_stats[0] if daily_stats and daily_stats[0]["steps"] > 0 else None
 
+    # ✅ NEW: all members tied for #1 (same top steps)
+    if daily_winner:
+        top_steps = daily_winner["steps"]
+        daily_winners = [e for e in daily_stats if e["steps"] == top_steps]
+    else:
+        daily_winners = []
+
     # ---- MONTHLY: count 1st-place days ----
     first_places = {uid: 0 for uid in user_ids}
     totals = {uid: 0 for uid in user_ids}
@@ -681,15 +688,23 @@ def team_leaderboard(team_id):
 
     # Winner = most 1st-place days, tie-break by total steps
     contenders = [e for e in monthly_stats if e["first_places"] > 0]
-    monthly_winner = (
-        max(contenders, key=lambda e: (e["first_places"], e["steps"]))
-        if contenders else None
-    )
+
+    if contenders:
+        best_fp = max(e["first_places"] for e in contenders)
+        top_fp = [e for e in contenders if e["first_places"] == best_fp]
+        best_steps = max(e["steps"] for e in top_fp)
+        monthly_winners = [e for e in top_fp if e["steps"] == best_steps]
+        monthly_winner = monthly_winners[0]
+    else:
+        monthly_winners = []
+        monthly_winner = None
 
     return jsonify({
         "status": "success",
         "daily_winner": daily_winner,
+        "daily_winners": daily_winners,       # ✅ new
         "monthly_winner": monthly_winner,
+        "monthly_winners": monthly_winners,   # ✅ new
         "daily_leaderboard": daily_stats,
         "monthly_leaderboard": monthly_stats,
     }), 200
