@@ -3783,7 +3783,13 @@ def upload_story():
         # 🚨 Check if it's a video
         if ext in VIDEO_EXTS or mime in ('video/mp4', 'video/quicktime'):
             media_type = "video"
-            return _save_video_story(uid, f, caption)
+
+            try:
+                duration = float(request.form.get('duration') or 0) or None
+            except (ValueError, TypeError):
+                return jsonify({"error": "Invalid video duration"}), 400
+
+            return _save_video_story(uid, f, caption, duration)
             
         if ext not in ('jpg', 'jpeg', 'png') and mime not in ('image/jpeg', 'image/jpg', 'image/png'):
             return jsonify({"error": "Only PNG, JPG or JPEG images are allowed"}), 400
