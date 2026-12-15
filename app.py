@@ -3894,6 +3894,8 @@ def upload_story():
         _remove_story_file(name)
         print(f"❌ story save failed: {e}")
         return jsonify({"error": "Could not save your story"}), 500
+
+    print("Received caption:", repr(request.form.get("caption")))
         
     return jsonify({"status": "success"}), 201
 
