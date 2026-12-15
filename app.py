@@ -3772,6 +3772,8 @@ def upload_story():
     j = request.get_json(silent=True) or {}
     caption = ((request.form.get('caption') or j.get('caption') or '')).strip()[:200] or None
 
+    print("Received caption:", repr(request.form.get("caption")))
+
     cutoff = datetime.utcnow() - STORY_TTL
     active = Story.query.filter(Story.user_id == uid, Story.created_at >= cutoff,
                                 Story.is_deleted == False).count()
@@ -3894,8 +3896,6 @@ def upload_story():
         _remove_story_file(name)
         print(f"❌ story save failed: {e}")
         return jsonify({"error": "Could not save your story"}), 500
-
-    print("Received caption:", repr(request.form.get("caption")))
         
     return jsonify({"status": "success"}), 201
 
