@@ -71,10 +71,6 @@ app.config.update(
     PERMANENT_SESSION_LIFETIME=timedelta(days=400)   # 👈 Maximum browser limit
 )
 
-#app.config['MAX_CONTENT_LENGTH'] = 12 * 1024 * 1024  # 20 MB file + form overhead
-# TEMPORARY: effectively no limit for debugging. Put back to 12 MB when done.
-# 10 MB file + ~2 MB for multipart/form overhead
-app.config['MAX_CONTENT_LENGTH'] = 30 * 1024 * 1024
 db = SQLAlchemy(app)
 
 migrate = Migrate(app, db)  # 🚀 Initialize Migrate with your app and db
@@ -926,7 +922,16 @@ PRESENCE_TTL_SECONDS = 8  # app polls every 3s
 
 @app.errorhandler(413)
 def _too_large(e):
-    return jsonify({"error": "File too large (max 10 MB)"}), 413
+    p = request.path
+    if p == '/api/stories':
+        msg = "File too large. Images: max 30 MB, videos: max 50 MB."
+    elif p.startswith('/api/profile/avatar'):
+        msg = "Image too large (max 5 MB)"
+    elif '/messages' in p:
+        msg = "File too large (max 10 MB)"
+    else:
+        msg = "File too large"
+    return jsonify({"error": msg}), 413
 
 # ---------- helpers ----------
 def _iso_utc(dt):
