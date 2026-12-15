@@ -51,7 +51,7 @@ app.config['SQLALCHEMY_ENGINE_OPTIONS'] = {
     'pool_pre_ping': True
 }
 
-app.config['MAX_CONTENT_LENGTH'] = 17 * 1024 * 1024
+app.config['MAX_CONTENT_LENGTH'] = 55 * 1024 * 1024  # 55 MB
 
 """
 # At development
@@ -3527,7 +3527,9 @@ STORY_NAME_RE = re.compile(r'^[a-f0-9]{32}\.(jpg|mp4|mov)$')
 VIDEO_EXTS = {'mp4', 'mov'}
 MAX_VIDEO_BYTES = 10 * 1024 * 1024
 MAX_VIDEO_SECONDS = 30
-MAX_STORY_IMAGE_BYTES = 10 * 1024 * 1024
+
+MAX_STORY_IMAGE_BYTES = 30 * 1024 * 1024  # 30 MB
+MAX_STORY_VIDEO_BYTES = 50 * 1024 * 1024  # 50 MB
 
 def _story_ctype(name):
     ext = name.rsplit('.', 1)[-1].lower()
@@ -3548,46 +3550,93 @@ class Story(db.Model):
 
     user = db.relationship('User', backref=db.backref('stories', lazy=True))
 
-def _save_video_story(uid, f, caption):
+
+def _save_video_story(uid, f, caption, duration):
     ext = os.path.splitext(f.filename or '')[1].lower().lstrip('.')
     mime = (f.mimetype or '').lower()
+
     if ext not in VIDEO_EXTS:
-        ext = {'video/mp4': 'mp4', 'video/quicktime': 'mov'}.get(mime, '')
+        ext = {
+            'video/mp4': 'mp4',
+            'video/quicktime': 'mov'
+        }.get(mime, '')
+
     if ext not in VIDEO_EXTS:
         return jsonify({"error": "Only MP4 or MOV videos are allowed"}), 400
 
-    data = f.read(MAX_VIDEO_BYTES + 1)
+    # Validate file size before reading
+    try:
+        f.stream.seek(0, os.SEEK_END)
+        video_size = f.stream.tell()
+        f.stream.seek(0)
+
+        if video_size > MAX_STORY_VIDEO_BYTES:
+            return jsonify({
+                "error": "Video too large (maximum 50 MB)"
+            }), 413
+
+    except (OSError, AttributeError):
+        return jsonify({
+            "error": "Could not validate video size. Please try again."
+        }), 400
+
+    data = f.read(MAX_STORY_VIDEO_BYTES + 1)
+
     if not data:
         return jsonify({"error": "The video is empty"}), 400
-    if len(data) > MAX_VIDEO_BYTES:
-        return jsonify({"error": "Video too large (max 15 MB)"}), 413
-    if data[4:8] != b'ftyp':                      # real MP4/MOV signature
-        return jsonify({"error": "Invalid or unsupported video"}), 400
 
-    try:
-        duration = int(float(request.form.get('duration') or 0))
-    except (TypeError, ValueError):
-        duration = 0
-    if duration > MAX_VIDEO_SECONDS + 1:
-        return jsonify({"error": f"Video too long (max {MAX_VIDEO_SECONDS} seconds)"}), 400
+    if len(data) > MAX_STORY_VIDEO_BYTES:
+        return jsonify({
+            "error": "Video too large (maximum 50 MB)"
+        }), 413
+
+    if data[4:8] != b'ftyp':
+        return jsonify({
+            "error": "Invalid or unsupported video"
+        }), 400
+
+    if duration is not None and duration > MAX_VIDEO_SECONDS + 1:
+        return jsonify({
+            "error": f"Video too long (max {MAX_VIDEO_SECONDS} seconds)"
+        }), 400
 
     name = f"{secrets.token_hex(16)}.{ext}"
-    try:
-        s3.upload_fileobj(io.BytesIO(data), B2_BUCKET, STORY_PREFIX + name,
-                          ExtraArgs={'ContentType': _story_ctype(name)})
-    except Exception as e:
-        print(f"❌ story video upload failed: {e}")
-        return jsonify({"error": "Upload failed. Please try again."}), 502
 
     try:
-        db.session.add(Story(user_id=uid, file=name, caption=caption,
-                             media_type='video', duration_seconds=duration or None))
+        s3.upload_fileobj(
+            io.BytesIO(data),
+            B2_BUCKET,
+            STORY_PREFIX + name,
+            ExtraArgs={'ContentType': _story_ctype(name)}
+        )
+
+    except Exception as e:
+        print(f"❌ story video upload failed: {e}")
+        return jsonify({
+            "error": "Upload failed. Please try again."
+        }), 502
+
+    try:
+        db.session.add(
+            Story(
+                user_id=uid,
+                file=name,
+                caption=caption,
+                media_type='video',
+                duration_seconds=duration or None
+            )
+        )
         db.session.commit()
+
     except Exception as e:
         db.session.rollback()
         _remove_story_file(name)
         print(f"❌ story video save failed: {e}")
-        return jsonify({"error": "Could not save your story"}), 500
+
+        return jsonify({
+            "error": "Could not save your story"
+        }), 500
+
     return jsonify({"status": "success"}), 201
 
 def _active_stories():
@@ -3745,8 +3794,8 @@ def upload_story():
     if not data:
         return jsonify({"error": "No image received"}), 400
     if len(data) > MAX_STORY_IMAGE_BYTES:
-        return jsonify({"error": "Image too large (max 10 MB)"}), 413
-
+        return jsonify({"error": "Image too large (max 30 MB)"}), 413
+    
     try:
         img = Image.open(io.BytesIO(data))
         if img.format not in ('JPEG', 'PNG'):
