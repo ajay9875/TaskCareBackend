@@ -1432,11 +1432,6 @@ def post_team_message(team_id):
             attachment_name=attachment["name"] if attachment else None,
             attachment_mime=attachment["mime"] if attachment else None,
             attachment_size=attachment["size"] if attachment else None,
-            team_id=team.id, user_id=uid, body=body,
-            story_id=story.id,
-            story_owner_id=story.user_id,
-            story_caption=(story.caption or None),
-            story_media_type=story.media_type,
         )
         db.session.add(msg)
         db.session.commit()
