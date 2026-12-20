@@ -128,6 +128,10 @@ class TeamMessage(db.Model):
     body = db.Column(db.Text, nullable=False)
     reply_to_id = db.Column(db.Integer, nullable=True, index=True)   # plain int, no FK
     mentions = db.Column(db.Text, nullable=True)                      # JSON list of user ids
+    story_id = db.Column(db.Integer, nullable=True, index=True)   # plain int, no FK
+    story_owner_id = db.Column(db.Integer, nullable=True)
+    story_caption = db.Column(db.String(200), nullable=True)
+    story_media_type = db.Column(db.String(20), nullable=True)
     created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, index=True)
     edited_at = db.Column(db.DateTime, nullable=True, index=True)
     deleted_at = db.Column(db.DateTime, nullable=True, index=True)
@@ -626,7 +630,7 @@ def team_leaderboard(team_id):
         return jsonify({"error": "You are not in this team"}), 403
 
     today = datetime.now(IST).date()
-    start_of_month = today.replace(day=1)
+    start_of_month = today.replace(day=1) 
 
     members = TeamMember.query.filter_by(team_id=team_id).all()
     user_ids = [m.user_id for m in members]
@@ -879,7 +883,7 @@ def dm_list():
         if last.deleted_at:
             preview = "🚫 Message deleted"
         elif last.body:
-            preview = last.body[:80]
+            preview = ("↩️ Story: " if last.story_id else "") + last.body[:80]
         else:
             preview = _attachment_label(
                 (last.attachment_file or '').rsplit('.', 1)[-1].lower() in IMAGE_EXTS,
@@ -1099,6 +1103,13 @@ def _serialize_messages(msgs, current_user_id=None, team_id=None):
         user_ids.update(ids)
     user_ids.update(r.user_id for r in replies.values())
 
+    user_ids.update(m.story_owner_id for m in msgs if m.story_owner_id)
+    story_ids = {m.story_id for m in msgs if m.story_id}
+    live_stories = {}
+    if story_ids:
+        live_stories = {s.id: s for s in
+                        _active_stories().filter(Story.id.in_(story_ids)).all()}
+
     users = {u.id: u for u in User.query.filter(User.id.in_(user_ids)).all()}
 
     # ✅ NEW: Safely calculate max read ID by others
@@ -1134,6 +1145,23 @@ def _serialize_messages(msgs, current_user_id=None, team_id=None):
                 "name": ru.name if ru else "Unknown",
                 "body": rbody,
                 "deleted": rdel,
+            }
+
+        if m.story_id and not deleted:
+            st = live_stories.get(m.story_id)
+            owner = users.get(m.story_owner_id)
+            kind = (st.media_type if st else m.story_media_type) or 'image'
+            reply_obj = {
+                "id": m.story_id,
+                "user_id": m.story_owner_id,
+                "name": owner.name if owner else "Unknown",
+                "body": "",
+                "deleted": False,
+                "story_id": m.story_id,
+                "story_available": bool(st),
+                "story_media_type": kind,
+                "story_caption": (st.caption if st else m.story_caption),
+                "story_thumb": _story_url(st.file) if (st and kind == 'image') else None,
             }
 
         out.append({
@@ -1404,6 +1432,11 @@ def post_team_message(team_id):
             attachment_name=attachment["name"] if attachment else None,
             attachment_mime=attachment["mime"] if attachment else None,
             attachment_size=attachment["size"] if attachment else None,
+            team_id=team.id, user_id=uid, body=body,
+            story_id=story.id,
+            story_owner_id=story.user_id,
+            story_caption=(story.caption or None),
+            story_media_type=story.media_type,
         )
         db.session.add(msg)
         db.session.commit()
@@ -4040,12 +4073,12 @@ def reply_to_story(story_id):
     if reaction:
         if len(reaction) > 8:
             return jsonify({"error": "Invalid reaction"}), 400
-        body = f"{reaction} Reacted to your story"
+        body = reaction
         push_body_tail = f"reacted {reaction} to your story"
     elif text:
         if len(text) > MAX_STORY_REPLY_CHARS:
             return jsonify({"error": f"Reply too long (max {MAX_STORY_REPLY_CHARS} chars)"}), 400
-        body = f"↩️ Replied to your story: {text}"
+        body = text
         push_body_tail = f"replied to your story: {text}"
     else:
         return jsonify({"error": "Reply cannot be empty"}), 400
@@ -4056,7 +4089,13 @@ def reply_to_story(story_id):
 
     sender = User.query.get(uid)
     try:
-        msg = TeamMessage(team_id=team.id, user_id=uid, body=body)
+        msg = TeamMessage(
+            team_id=team.id, user_id=uid, body=body,
+            story_id=story.id,
+            story_owner_id=story.user_id,
+            story_caption=(story.caption or None),
+            story_media_type=story.media_type,
+        )
         db.session.add(msg)
         db.session.commit()
     except Exception as e:
