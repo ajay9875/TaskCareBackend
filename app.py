@@ -279,7 +279,15 @@ def _music_admin():
     return u
 
 
+import itsdangerous
+
+_serializer = itsdangerous.URLSafeTimedSerializer(SECRET_KEY, salt="music-stream")
+
+def _stream_token(filename: str) -> str:
+    return _serializer.dumps({"f": filename})
+
 def _track_json(t: MusicTrack):
+    token = _stream_token(t.file_name)
     return {
         "id": t.id,
         "title": t.title,
@@ -287,7 +295,7 @@ def _track_json(t: MusicTrack):
         "album": t.album or "",
         "genre": t.genre or "",
         "duration_seconds": t.duration_seconds,
-        "url": f"/api/music/stream/{t.file_name}",
+        "url": f"/api/music/stream/{t.file_name}?t={token}",
     }
 
 
@@ -339,6 +347,13 @@ def music_list_tracks():
     rows = query.order_by(MusicTrack.created_at.desc()).limit(200).all()
     return jsonify({"status": "success", "tracks": [_track_json(t) for t in rows]})
 
+import re
+from datetime import datetime
+
+def _safe_base_name(filename: str) -> str:
+    base = os.path.splitext(os.path.basename(filename))[0]
+    base = re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("._-")
+    return (base or "track")[:80]
 
 @app.route("/api/music/tracks/upload", methods=["POST"])
 def music_upload_track():
@@ -370,8 +385,11 @@ def music_upload_track():
     if not title:
         title = os.path.splitext(f.filename)[0][:200]
 
-    stored = f"{secrets.token_hex(16)}.{ext}"
+    orig_base = _safe_base_name(f.filename)
+    stamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+    stored = f"{orig_base}_{stamp}.{ext}"
     key = MUSIC_PREFIX + stored
+
     ctype = f.mimetype or mimetypes.guess_type(stored)[0] or "audio/mpeg"
 
     try:
@@ -433,13 +451,23 @@ def music_upload_track():
 
 @app.route("/api/music/stream/<path:filename>", methods=["GET"])
 def music_stream(filename):
-    if not _music_user():
+    uid = session.get("user_id")
+    if not uid:
+        token = request.args.get("t")
+        if token:
+            try:
+                payload = _serializer.loads(token, max_age=MUSIC_URL_TTL)
+                if payload.get("f") == filename:
+                    uid = -1  # token is valid
+            except Exception:
+                uid = None
+    if not uid:
         return jsonify({"error": "Unauthorized"}), 401
 
     safe = secure_filename(filename)
     if safe != filename or "." not in safe:
         abort(404)
-
+        
     key = MUSIC_PREFIX + safe
     try:
         url = s3.generate_presigned_url(
@@ -456,7 +484,6 @@ def music_stream(filename):
         print(f"❌ music presign failed: {e}")
         abort(404)
     return redirect(url, code=302)
-
 
 @app.route("/api/music/tracks/<int:track_id>", methods=["DELETE"])
 def music_delete_track(track_id):
