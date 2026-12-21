@@ -5302,6 +5302,14 @@ def public_stats():
         stat = AppStat.query.filter_by(key='total_api_calls').first()
         total_api_calls = stat.value if stat else 0
         total_reel_seconds = int( db.session.query(func.coalesce(func.sum(ReelDaily.seconds), 0)).scalar() or 0 )
+        total_stories = Story.query.filter(
+            Story.created_at >= datetime.utcnow() - timedelta(hours=24)
+        ).count()        
+
+        total_music_tracks = MusicTrack.query.count()
+        total_music_playlists = MusicPlaylist.query.count()
+        official_music_playlists = MusicPlaylist.query.filter_by(is_official=True).count()
+        total_track_likes = MusicTrackLike.query.count()
 
         return jsonify({
             "status": "success",
@@ -5312,6 +5320,12 @@ def public_stats():
             "total_teams": int(total_teams),           # ✅ Added
             "total_api_calls": int(total_api_calls),   # ✅ Added
             "total_reel_seconds": total_reel_seconds,
+
+            "total_music_tracks": total_music_tracks,
+            "total_music_playlists": total_music_playlists,
+            "official_music_playlists": official_music_playlists,
+            "total_track_likes": total_track_likes,
+
             # ✅ Pre-formatted display strings
             "display": {
                 "total_users":   format_compact_number(total_users),
@@ -5320,6 +5334,11 @@ def public_stats():
                 "total_teams":   format_compact_number(total_teams),      # ✅ Added
                 "total_api_calls": format_compact_number(total_api_calls), # ✅ Added
                 "total_reel_time": format_reel_duration(total_reel_seconds),
+                "total_music_tracks": f"{total_music_tracks:,}",
+                "total_music_playlists": f"{total_music_playlists:,}",
+                "official_music_playlists": f"{official_music_playlists:,}",
+                "total_track_likes": f"{total_track_likes:,}",
+                "total_stories": format_compact_number(total_stories),
             },
         }), 200
     except Exception as e:
