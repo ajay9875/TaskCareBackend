@@ -671,6 +671,8 @@ def music_get_playlist(pid):
         "playlist": _playlist_json(p, count=len(playable)),
         "can_edit": _can_edit_playlist(p, u),
         "can_delete": _can_delete_playlist(p, u),
+        "can_upload": bool(_is_admin(u)),
+        "can_delete_track": bool(_is_admin(u)),
         "tracks": tracks_out,
         "children": children_out,
         "playable_tracks": playable,
