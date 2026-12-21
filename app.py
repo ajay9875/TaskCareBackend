@@ -216,104 +216,82 @@ class StepSyncEvent(db.Model):
     created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
 
 # =====================================================================
-# 🎵 MUSIC (Jamendo edition)
-# Paste this whole block ABOVE `def initialize_database():` in app.py
-#
-# The app talks to Jamendo directly for search and streaming. This backend
-# only stores YOUR data: playlists, the Jamendo track ids inside them, and
-# listening history. New tables are created by db.create_all() on reload.
-# Uses your existing: db, app, session, User, _is_admin, datetime, timedelta,
-# jsonify, request
+# 🎵 MUSIC (Backblaze B2) — tracks + official playlists + user playlists
 # =====================================================================
+import mimetypes
+
+MUSIC_PREFIX = "music/"
+MAX_MUSIC_BYTES = 40 * 1024 * 1024  # 40 MB
+ALLOWED_AUDIO_EXTS = {"mp3", "m4a", "aac", "wav", "ogg"}
+MUSIC_URL_TTL = 3600
 MAX_USER_PLAYLISTS = 30
 MAX_PLAYLIST_TRACKS = 500
 
 
+class MusicTrack(db.Model):
+    __tablename__ = "music_track"
+    id = db.Column(db.Integer, primary_key=True)
+    title = db.Column(db.String(200), nullable=False)
+    artist = db.Column(db.String(150), nullable=True)
+    album = db.Column(db.String(150), nullable=True)
+    genre = db.Column(db.String(60), nullable=True)
+    duration_seconds = db.Column(db.Integer, nullable=True)
+    file_name = db.Column(db.String(120), nullable=False)
+    mime = db.Column(db.String(80), nullable=True)
+    size = db.Column(db.Integer, nullable=True)
+    uploaded_by = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False)
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+
+
 class MusicPlaylist(db.Model):
-    __tablename__ = 'music_playlist'
+    __tablename__ = "music_playlist"
     id = db.Column(db.Integer, primary_key=True)
     name = db.Column(db.String(80), nullable=False)
     description = db.Column(db.String(200), nullable=True)
-    owner_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False, index=True)
+    owner_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False, index=True)
     is_official = db.Column(db.Boolean, nullable=False, default=False, index=True)
     created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
 
 
 class MusicPlaylistTrack(db.Model):
-    """A Jamendo track inside a playlist (we keep only its id + display info)."""
-    __tablename__ = 'music_playlist_track'
+    __tablename__ = "music_playlist_track"
     id = db.Column(db.Integer, primary_key=True)
-    playlist_id = db.Column(db.Integer, db.ForeignKey('music_playlist.id'), nullable=False, index=True)
-    jamendo_id = db.Column(db.Integer, nullable=False, index=True)
-    title = db.Column(db.String(200), nullable=False)
-    artist = db.Column(db.String(150), nullable=True)
-    image = db.Column(db.String(300), nullable=True)
-    genre = db.Column(db.String(60), nullable=True)
-    duration_seconds = db.Column(db.Integer, nullable=True)
+    playlist_id = db.Column(db.Integer, db.ForeignKey("music_playlist.id"), nullable=False, index=True)
+    track_id = db.Column(db.Integer, db.ForeignKey("music_track.id"), nullable=False, index=True)
     position = db.Column(db.Integer, nullable=False, default=0)
     added_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
-    __table_args__ = (db.UniqueConstraint('playlist_id', 'jamendo_id', name='uq_music_pl_jamendo'),)
+    __table_args__ = (
+        db.UniqueConstraint("playlist_id", "track_id", name="uq_music_pl_track"),
+    )
 
 
-class MusicListen(db.Model):
-    __tablename__ = 'music_listen'
-    id = db.Column(db.Integer, primary_key=True)
-    user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False, index=True)
-    jamendo_id = db.Column(db.Integer, nullable=False, index=True)
-    title = db.Column(db.String(200), nullable=True)
-    artist = db.Column(db.String(150), nullable=True)
-    genre = db.Column(db.String(60), nullable=True)
-    seconds_played = db.Column(db.Integer, nullable=False, default=0)
-    completed = db.Column(db.Boolean, nullable=False, default=False)
-    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow, index=True)
-
-
-# ---------- helpers ----------
 def _music_user():
-    """Returns (user, error_response) for any logged-in user."""
-    uid = session.get('user_id')
+    uid = session.get("user_id")
     if not uid:
-        return None, (jsonify({"error": "Unauthorized"}), 401)
-    u = User.query.get(uid)
-    if not u:
-        return None, (jsonify({"error": "Unauthorized"}), 401)
-    return u, None
+        return None
+    return User.query.get(uid)
 
 
 def _music_admin():
-    """Returns (user, error_response). Session user id + admin email list."""
-    u, err = _music_user()
-    if err:
-        return None, err
-    if not _is_admin(u):
-        return None, (jsonify({"error": "Admin access required"}), 403)
-    return u, None
+    u = _music_user()
+    if not u or not _is_admin(u):
+        return None
+    return u
 
 
-def _clip(value, n):
-    s = (str(value) if value is not None else '').strip()
-    return s[:n] if s else None
+def _track_json(t: MusicTrack):
+    return {
+        "id": t.id,
+        "title": t.title,
+        "artist": t.artist or "",
+        "album": t.album or "",
+        "genre": t.genre or "",
+        "duration_seconds": t.duration_seconds,
+        "url": f"/api/music/stream/{t.file_name}",
+    }
 
 
-def _clean_image(url):
-    url = (url or '').strip()
-    if url.startswith('https://') and 'jamendo.com' in url and len(url) <= 300:
-        return url
-    return None
-
-
-def _can_edit_playlist(p, user):
-    """Featured playlists: admins only. Personal playlists: owner only."""
-    if p.is_official:
-        return _is_admin(user)
-    return p.owner_id == user.id
-
-
-def _can_view_playlist(p, user):
-    return bool(p.is_official or p.owner_id == user.id)
-
-
-def _playlist_json(p, count=None):
+def _playlist_json(p: MusicPlaylist, count=None):
     if count is None:
         count = MusicPlaylistTrack.query.filter_by(playlist_id=p.id).count()
     return {
@@ -326,74 +304,255 @@ def _playlist_json(p, count=None):
     }
 
 
-def _pt_json(t):
-    return {
-        "id": t.jamendo_id,                 # the Jamendo track id
-        "title": t.title,
-        "artist": t.artist or "",
-        "image": t.image,
-        "genre": t.genre,
-        "duration_seconds": t.duration_seconds,
-    }
+def _can_edit_playlist(p: MusicPlaylist, u: User):
+    if p.is_official:
+        return bool(_is_admin(u))
+    return p.owner_id == u.id
 
 
-def _next_position(playlist_id):
+def _can_view_playlist(p: MusicPlaylist, u: User):
+    return bool(p.is_official or p.owner_id == u.id)
+
+
+def _next_position(playlist_id: int):
     m = db.session.query(db.func.max(MusicPlaylistTrack.position)) \
         .filter(MusicPlaylistTrack.playlist_id == playlist_id).scalar()
     return (m if m is not None else -1) + 1
 
 
-# ---------- playlists ----------
-@app.route('/api/music/playlists', methods=['GET'])
+# ---------- tracks (upload is admin-only) ----------
+@app.route("/api/music/tracks", methods=["GET"])
+def music_list_tracks():
+    if not _music_user():
+        return jsonify({"error": "Unauthorized"}), 401
+
+    q = (request.args.get("q") or "").strip()
+    query = MusicTrack.query
+    if q:
+        like = f"%{q}%"
+        query = query.filter(db.or_(
+            MusicTrack.title.ilike(like),
+            MusicTrack.artist.ilike(like),
+            MusicTrack.album.ilike(like),
+            MusicTrack.genre.ilike(like),
+        ))
+    rows = query.order_by(MusicTrack.created_at.desc()).limit(200).all()
+    return jsonify({"status": "success", "tracks": [_track_json(t) for t in rows]})
+
+
+@app.route("/api/music/tracks/upload", methods=["POST"])
+def music_upload_track():
+    u = _music_admin()
+    if not u:
+        return jsonify({"error": "Admin access required"}), 403
+
+    f = request.files.get("file")
+    if not f or not f.filename:
+        return jsonify({"error": "Audio file is required"}), 400
+
+    title = (request.form.get("title") or "").strip()
+    artist = (request.form.get("artist") or "").strip()
+    album = (request.form.get("album") or "").strip()
+    genre = (request.form.get("genre") or "").strip()
+    duration = request.form.get("duration")
+    playlist_id = request.form.get("playlist_id")
+
+    ext = os.path.splitext(f.filename)[1].lower().lstrip(".")
+    if ext not in ALLOWED_AUDIO_EXTS:
+        return jsonify({"error": "Only MP3, M4A, AAC, WAV or OGG allowed"}), 400
+
+    data = f.read(MAX_MUSIC_BYTES + 1)
+    if not data:
+        return jsonify({"error": "File is empty"}), 400
+    if len(data) > MAX_MUSIC_BYTES:
+        return jsonify({"error": "File too large (max 40 MB)"}), 413
+
+    if not title:
+        title = os.path.splitext(f.filename)[0][:200]
+
+    stored = f"{secrets.token_hex(16)}.{ext}"
+    key = MUSIC_PREFIX + stored
+    ctype = f.mimetype or mimetypes.guess_type(stored)[0] or "audio/mpeg"
+
+    try:
+        s3.upload_fileobj(io.BytesIO(data), B2_BUCKET, key,
+                          ExtraArgs={"ContentType": ctype})
+    except Exception as e:
+        print(f"❌ music upload failed: {e}")
+        return jsonify({"error": "Upload failed. Please try again."}), 502
+
+    try:
+        dur = None
+        if duration:
+            try:
+                dur = int(float(duration))
+            except (TypeError, ValueError):
+                dur = None
+
+        t = MusicTrack(
+            title=title, artist=artist or None, album=album or None,
+            genre=genre or None, duration_seconds=dur,
+            file_name=stored, mime=ctype, size=len(data),
+            uploaded_by=u.id,
+        )
+        db.session.add(t)
+        db.session.flush()
+
+        # Auto-add to the playlist when uploaded from inside a playlist
+        added_to_playlist = False
+        if playlist_id:
+            try:
+                pid = int(playlist_id)
+                p = MusicPlaylist.query.get(pid)
+                if p and _can_edit_playlist(p, u):
+                    db.session.add(MusicPlaylistTrack(
+                        playlist_id=p.id,
+                        track_id=t.id,
+                        position=_next_position(p.id),
+                    ))
+                    added_to_playlist = True
+            except (TypeError, ValueError):
+                pass
+
+        db.session.commit()
+    except Exception as e:
+        db.session.rollback()
+        try:
+            s3.delete_object(Bucket=B2_BUCKET, Key=key)
+        except Exception:
+            pass
+        print(f"❌ music save failed: {e}")
+        return jsonify({"error": "Could not save track"}), 500
+
+    return jsonify({
+        "status": "success",
+        "track": _track_json(t),
+        "added_to_playlist": added_to_playlist,
+    }), 201
+
+
+@app.route("/api/music/stream/<path:filename>", methods=["GET"])
+def music_stream(filename):
+    if not _music_user():
+        return jsonify({"error": "Unauthorized"}), 401
+
+    safe = secure_filename(filename)
+    if safe != filename or "." not in safe:
+        abort(404)
+
+    key = MUSIC_PREFIX + safe
+    try:
+        url = s3.generate_presigned_url(
+            "get_object",
+            Params={
+                "Bucket": B2_BUCKET,
+                "Key": key,
+                "ResponseContentType": mimetypes.guess_type(safe)[0] or "audio/mpeg",
+                "ResponseContentDisposition": "inline",
+            },
+            ExpiresIn=MUSIC_URL_TTL,
+        )
+    except Exception as e:
+        print(f"❌ music presign failed: {e}")
+        abort(404)
+    return redirect(url, code=302)
+
+
+@app.route("/api/music/tracks/<int:track_id>", methods=["DELETE"])
+def music_delete_track(track_id):
+    u = _music_admin()
+    if not u:
+        return jsonify({"error": "Admin access required"}), 403
+
+    t = MusicTrack.query.get(track_id)
+    if not t:
+        return jsonify({"error": "Track not found"}), 404
+
+    try:
+        s3.delete_object(Bucket=B2_BUCKET, Key=MUSIC_PREFIX + t.file_name)
+    except Exception:
+        pass
+    MusicPlaylistTrack.query.filter_by(track_id=t.id).delete()
+    db.session.delete(t)
+    db.session.commit()
+    return jsonify({"status": "success"})
+
+
+# ---------- playlists (official + personal) ----------
+@app.route("/api/music/playlists", methods=["GET"])
 def music_list_playlists():
-    u, err = _music_user()
-    if err:
-        return err
+    u = _music_user()
+    if not u:
+        return jsonify({"error": "Unauthorized"}), 401
+
     official = (MusicPlaylist.query.filter_by(is_official=True)
                 .order_by(MusicPlaylist.created_at.desc()).all())
     mine = (MusicPlaylist.query.filter_by(owner_id=u.id, is_official=False)
             .order_by(MusicPlaylist.created_at.desc()).all())
+
     return jsonify({
         "status": "success",
         "official": [_playlist_json(p) for p in official],
         "mine": [_playlist_json(p) for p in mine],
+        "is_admin": bool(_is_admin(u)),
     })
 
 
-@app.route('/api/music/playlists/<int:pid>', methods=['GET'])
+@app.route("/api/music/playlists/<int:pid>", methods=["GET"])
 def music_get_playlist(pid):
-    u, err = _music_user()
-    if err:
-        return err
+    u = _music_user()
+    if not u:
+        return jsonify({"error": "Unauthorized"}), 401
+
     p = MusicPlaylist.query.get(pid)
     if not p or not _can_view_playlist(p, u):
         return jsonify({"error": "Playlist not found"}), 404
+
     rows = (MusicPlaylistTrack.query.filter_by(playlist_id=p.id)
             .order_by(MusicPlaylistTrack.position.asc(), MusicPlaylistTrack.id.asc()).all())
+    track_ids = [r.track_id for r in rows]
+    tracks = {t.id: t for t in MusicTrack.query.filter(MusicTrack.id.in_(track_ids)).all()}
+
+    out = []
+    for r in rows:
+        t = tracks.get(r.track_id)
+        if t:
+            out.append(_track_json(t))
+
     return jsonify({
         "status": "success",
-        "playlist": _playlist_json(p, count=len(rows)),
+        "playlist": _playlist_json(p, count=len(out)),
         "can_edit": _can_edit_playlist(p, u),
-        "tracks": [_pt_json(t) for t in rows],
+        "tracks": out,
     })
 
 
-@app.route('/api/music/playlists', methods=['POST'])
+@app.route("/api/music/playlists", methods=["POST"])
 def music_create_playlist():
-    u, err = _music_user()
-    if err:
-        return err
+    u = _music_user()
+    if not u:
+        return jsonify({"error": "Unauthorized"}), 401
+
     data = request.get_json(silent=True) or {}
-    name = (data.get('name') or '').strip()
-    desc = (data.get('description') or '').strip()[:200]
-    if not name:
-        return jsonify({"error": "Playlist name is required"}), 400
-    if len(name) > 80:
-        return jsonify({"error": "Name too long (max 80 characters)"}), 400
-    n = MusicPlaylist.query.filter_by(owner_id=u.id, is_official=False).count()
-    if n >= MAX_USER_PLAYLISTS:
-        return jsonify({"error": f"You can have up to {MAX_USER_PLAYLISTS} playlists"}), 400
-    p = MusicPlaylist(name=name, description=desc or None, owner_id=u.id, is_official=False)
+    name = (data.get("name") or "").strip()
+    desc = (data.get("description") or "").strip()[:200]
+    official = bool(data.get("official"))
+
+    if not name or len(name) > 80:
+        return jsonify({"error": "Enter a playlist name (max 80 characters)"}), 400
+
+    if official:
+        if not _is_admin(u):
+            return jsonify({"error": "Admin access required"}), 403
+        p = MusicPlaylist(name=name, description=desc or None,
+                          owner_id=u.id, is_official=True)
+    else:
+        n = MusicPlaylist.query.filter_by(owner_id=u.id, is_official=False).count()
+        if n >= MAX_USER_PLAYLISTS:
+            return jsonify({"error": f"You can have up to {MAX_USER_PLAYLISTS} playlists"}), 400
+        p = MusicPlaylist(name=name, description=desc or None,
+                          owner_id=u.id, is_official=False)
+
     try:
         db.session.add(p)
         db.session.commit()
@@ -404,20 +563,23 @@ def music_create_playlist():
     return jsonify({"status": "success", "playlist": _playlist_json(p, count=0)}), 201
 
 
-@app.route('/api/music/playlists/<int:pid>', methods=['PATCH'])
+@app.route("/api/music/playlists/<int:pid>", methods=["PATCH"])
 def music_rename_playlist(pid):
-    u, err = _music_user()
-    if err:
-        return err
+    u = _music_user()
+    if not u:
+        return jsonify({"error": "Unauthorized"}), 401
+
     p = MusicPlaylist.query.get(pid)
     if not p or not _can_view_playlist(p, u):
         return jsonify({"error": "Playlist not found"}), 404
     if not _can_edit_playlist(p, u):
         return jsonify({"error": "You can't edit this playlist"}), 403
+
     data = request.get_json(silent=True) or {}
-    name = (data.get('name') or '').strip()
+    name = (data.get("name") or "").strip()
     if not name or len(name) > 80:
         return jsonify({"error": "Enter a name (max 80 characters)"}), 400
+
     p.name = name
     try:
         db.session.commit()
@@ -427,16 +589,18 @@ def music_rename_playlist(pid):
     return jsonify({"status": "success", "playlist": _playlist_json(p)})
 
 
-@app.route('/api/music/playlists/<int:pid>', methods=['DELETE'])
+@app.route("/api/music/playlists/<int:pid>", methods=["DELETE"])
 def music_delete_playlist(pid):
-    u, err = _music_user()
-    if err:
-        return err
+    u = _music_user()
+    if not u:
+        return jsonify({"error": "Unauthorized"}), 401
+
     p = MusicPlaylist.query.get(pid)
     if not p or not _can_view_playlist(p, u):
         return jsonify({"error": "Playlist not found"}), 404
     if not _can_edit_playlist(p, u):
         return jsonify({"error": "You can't delete this playlist"}), 403
+
     try:
         MusicPlaylistTrack.query.filter_by(playlist_id=p.id).delete()
         db.session.delete(p)
@@ -448,11 +612,12 @@ def music_delete_playlist(pid):
     return jsonify({"status": "success"})
 
 
-@app.route('/api/music/playlists/<int:pid>/tracks', methods=['POST'])
+@app.route("/api/music/playlists/<int:pid>/tracks", methods=["POST"])
 def music_add_to_playlist(pid):
-    u, err = _music_user()
-    if err:
-        return err
+    u = _music_user()
+    if not u:
+        return jsonify({"error": "Unauthorized"}), 401
+
     p = MusicPlaylist.query.get(pid)
     if not p or not _can_view_playlist(p, u):
         return jsonify({"error": "Playlist not found"}), 404
@@ -460,188 +625,54 @@ def music_add_to_playlist(pid):
         return jsonify({"error": "You can't edit this playlist"}), 403
 
     data = request.get_json(silent=True) or {}
-    t = data.get('track') or {}
     try:
-        jid = int(t.get('id'))
-        if jid <= 0:
+        tid = int(data.get("track_id"))
+        if tid <= 0:
             raise ValueError
     except (TypeError, ValueError):
-        return jsonify({"error": "Invalid song"}), 400
-    title = _clip(t.get('title'), 200)
-    if not title:
-        return jsonify({"error": "Invalid song"}), 400
+        return jsonify({"error": "Invalid track"}), 400
 
-    if MusicPlaylistTrack.query.filter_by(playlist_id=p.id, jamendo_id=jid).first():
+    t = MusicTrack.query.get(tid)
+    if not t:
+        return jsonify({"error": "Track not found"}), 404
+
+    if MusicPlaylistTrack.query.filter_by(playlist_id=p.id, track_id=tid).first():
         return jsonify({"status": "success", "already": True})
+
     if MusicPlaylistTrack.query.filter_by(playlist_id=p.id).count() >= MAX_PLAYLIST_TRACKS:
         return jsonify({"error": f"A playlist can hold up to {MAX_PLAYLIST_TRACKS} songs"}), 400
 
     try:
-        dur = t.get('duration_seconds')
         db.session.add(MusicPlaylistTrack(
-            playlist_id=p.id, jamendo_id=jid, title=title,
-            artist=_clip(t.get('artist'), 150),
-            image=_clean_image(t.get('image')),
-            genre=_clip(t.get('genre'), 60),
-            duration_seconds=int(dur) if isinstance(dur, (int, float)) and dur > 0 else None,
-            position=_next_position(p.id)))
+            playlist_id=p.id, track_id=tid, position=_next_position(p.id)))
         db.session.commit()
     except Exception as e:
         db.session.rollback()
         print(f"❌ add to playlist failed: {e}")
-        return jsonify({"error": "Could not add song"}), 500
+        return jsonify({"error": "Could not add track"}), 500
     return jsonify({"status": "success", "already": False}), 201
 
 
-@app.route('/api/music/playlists/<int:pid>/tracks/<int:jid>', methods=['DELETE'])
-def music_remove_from_playlist(pid, jid):
-    u, err = _music_user()
-    if err:
-        return err
+@app.route("/api/music/playlists/<int:pid>/tracks/<int:tid>", methods=["DELETE"])
+def music_remove_from_playlist(pid, tid):
+    u = _music_user()
+    if not u:
+        return jsonify({"error": "Unauthorized"}), 401
+
     p = MusicPlaylist.query.get(pid)
     if not p or not _can_view_playlist(p, u):
         return jsonify({"error": "Playlist not found"}), 404
     if not _can_edit_playlist(p, u):
         return jsonify({"error": "You can't edit this playlist"}), 403
+
     try:
-        MusicPlaylistTrack.query.filter_by(playlist_id=p.id, jamendo_id=jid).delete()
+        MusicPlaylistTrack.query.filter_by(playlist_id=p.id, track_id=tid).delete()
         db.session.commit()
     except Exception:
         db.session.rollback()
-        return jsonify({"error": "Could not remove song"}), 500
+        return jsonify({"error": "Could not remove track"}), 500
     return jsonify({"status": "success"})
 
-
-# ---------- listening history + interests ----------
-@app.route('/api/music/listen', methods=['POST'])
-def music_log_listen():
-    u, err = _music_user()
-    if err:
-        return err
-    data = request.get_json(silent=True) or {}
-    try:
-        jid = int(data.get('id'))
-        secs = max(0, min(int(float(data.get('seconds') or 0)), 6 * 3600))
-    except (TypeError, ValueError):
-        return jsonify({"error": "Invalid data"}), 400
-    if secs < 5 or jid <= 0:
-        return jsonify({"status": "ignored"})
-    try:
-        db.session.add(MusicListen(
-            user_id=u.id, jamendo_id=jid,
-            title=_clip(data.get('title'), 200),
-            artist=_clip(data.get('artist'), 150),
-            genre=_clip(data.get('genre'), 60),
-            seconds_played=secs, completed=bool(data.get('completed'))))
-        db.session.commit()
-    except Exception:
-        db.session.rollback()
-        return jsonify({"error": "Could not save"}), 500
-    return jsonify({"status": "success"}), 201
-
-
-@app.route('/api/music/insights', methods=['GET'])
-def music_insights():
-    """Your last 30 days of listening: minutes, top artists, top genres."""
-    u, err = _music_user()
-    if err:
-        return err
-    since = datetime.utcnow() - timedelta(days=30)
-    base = [MusicListen.user_id == u.id, MusicListen.created_at >= since]
-
-    total = db.session.query(db.func.coalesce(db.func.sum(MusicListen.seconds_played), 0)) \
-        .filter(*base).scalar() or 0
-    plays = MusicListen.query.filter(*base).count()
-
-    def top(col, limit=5):
-        rows = (db.session.query(col, db.func.sum(MusicListen.seconds_played).label('s'))
-                .filter(*base, col.isnot(None))
-                .group_by(col)
-                .order_by(db.desc('s'))
-                .limit(limit).all())
-        return [{"name": r[0], "minutes": int(round((r[1] or 0) / 60))} for r in rows]
-
-    return jsonify({
-        "status": "success",
-        "minutes": int(round(total / 60)),
-        "plays": plays,
-        "top_artists": top(MusicListen.artist),
-        "top_genres": top(MusicListen.genre),
-    })
-
-
-# ---------- ADMIN: featured playlists ----------
-@app.route('/api/admin/music/playlists', methods=['POST'])
-def admin_music_create_playlist():
-    u, err = _music_admin()
-    if err:
-        return err
-    data = request.get_json(silent=True) or {}
-    name = (data.get('name') or '').strip()
-    desc = (data.get('description') or '').strip()[:200]
-    if not name or len(name) > 80:
-        return jsonify({"error": "Enter a playlist name (max 80 characters)"}), 400
-    p = MusicPlaylist(name=name, description=desc or None, owner_id=u.id, is_official=True)
-    try:
-        db.session.add(p)
-        db.session.commit()
-    except Exception as e:
-        db.session.rollback()
-        print(f"❌ admin create playlist failed: {e}")
-        return jsonify({"error": "Could not create playlist"}), 500
-    return jsonify({"status": "success", "playlist": _playlist_json(p, count=0)}), 201
-
-# ---------- Jamendo search proxy (All songs screen) ----------
-import os, json, urllib.request, urllib.parse
-
-JAMENDO_CLIENT_ID = os.environ.get('JAMENDO_CLIENT_ID', '')
-
-@app.route('/api/music/tracks', methods=['GET'])
-def music_search_tracks():
-    """Proxy Jamendo search so the frontend gets normalized Track objects."""
-    u, err = _music_user()
-    if err:
-        return err
-
-    q = (request.args.get('q') or '').strip()
-    limit = 25
-
-    if not JAMENDO_CLIENT_ID:
-        return jsonify({"status": "success", "tracks": []})
-
-    params = {
-        'client_id': JAMENDO_CLIENT_ID,
-        'format': 'json',
-        'limit': str(limit),
-        'audioformat': 'mp32',
-        'include': 'musicinfo',
-    }
-    if q:
-        params['search'] = q
-
-    url = 'https://api.jamendo.com/v3.0/tracks/?' + urllib.parse.urlencode(params)
-    try:
-        with urllib.request.urlopen(url, timeout=10) as r:
-            data = json.loads(r.read().decode('utf-8'))
-    except Exception as e:
-        print(f"❌ jamendo search failed: {e}")
-        return jsonify({"error": "Search failed"}), 502
-
-    tracks = []
-    for t in data.get('results', []):
-        genres = [g.get('name') for g in (t.get('musicinfo') or {}).get('tags', []) if g.get('name')]
-        tracks.append({
-            "id": t.get('id'),
-            "title": t.get('name') or t.get('title') or '',
-            "artist": t.get('artist_name') or '',
-            "image": t.get('album_image') or t.get('image'),
-            "genre": genres[0] if genres else None,
-            "duration_seconds": t.get('duration'),
-            "url": t.get('audio'),
-        })
-    return jsonify({"status": "success", "tracks": tracks})
-
-# ===================== end MUSIC =====================
 
 # ======================
 # NUMBER FORMATTING HELPERS
