@@ -338,7 +338,10 @@ def _track_json(t: MusicTrack):
 
 def _playlist_json(p: MusicPlaylist, count=None):
     if count is None:
-        count = MusicPlaylistTrack.query.filter_by(playlist_id=p.id).count()
+        count = _playlist_total_tracks(p)
+    child_count = MusicPlaylistItem.query.filter_by(
+        playlist_id=p.id, kind="playlist"
+    ).count()
     return {
         "id": p.id,
         "name": p.name,
@@ -346,8 +349,14 @@ def _playlist_json(p: MusicPlaylist, count=None):
         "is_official": bool(p.is_official),
         "owner_id": p.owner_id,
         "track_count": count,
+        "playlist_count": child_count,
     }
 
+def _playlist_total_tracks(p: MusicPlaylist) -> int:
+    total = MusicPlaylistTrack.query.filter_by(playlist_id=p.id).count()
+    for it in MusicPlaylistItem.query.filter_by(playlist_id=p.id, kind="playlist").all():
+        total += MusicPlaylistTrack.query.filter_by(playlist_id=it.ref_id).count()
+    return total
 
 def _can_edit_playlist(p: MusicPlaylist, u: User):
     if p.is_official:
@@ -659,7 +668,7 @@ def music_get_playlist(pid):
 
     return jsonify({
         "status": "success",
-        "playlist": _playlist_json(p, count=len(tracks_out)),
+        "playlist": _playlist_json(p, count=len(playable)),
         "can_edit": _can_edit_playlist(p, u),
         "can_delete": _can_delete_playlist(p, u),
         "tracks": tracks_out,
