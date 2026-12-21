@@ -281,7 +281,9 @@ def _music_admin():
 
 import itsdangerous
 
-_serializer = itsdangerous.URLSafeTimedSerializer(SECRET_KEY, salt="music-stream")
+_serializer = itsdangerous.URLSafeTimedSerializer(
+    app.config["SECRET_KEY"], salt="music-stream"
+)
 
 def _stream_token(filename: str) -> str:
     return _serializer.dumps({"f": filename})
@@ -467,7 +469,7 @@ def music_stream(filename):
     safe = secure_filename(filename)
     if safe != filename or "." not in safe:
         abort(404)
-        
+
     key = MUSIC_PREFIX + safe
     try:
         url = s3.generate_presigned_url(
@@ -699,6 +701,10 @@ def music_remove_from_playlist(pid, tid):
         db.session.rollback()
         return jsonify({"error": "Could not remove track"}), 500
     return jsonify({"status": "success"})
+
+# ======================
+# Music ends
+# ======================
 
 
 # ======================
