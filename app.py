@@ -229,7 +229,7 @@ MUSIC_URL_TTL = 3600
 MAX_USER_PLAYLISTS = 30
 MAX_PLAYLIST_TRACKS = 500
 MAX_PLAYLIST_CHILDREN = 50
-LIKED_PLAYLIST_NAME = "Liked Songs"
+LOVED_TRACKS_PLAYLIST_NAME = "Loved Tracks"
 
 class MusicTrackLike(db.Model):
     __tablename__ = "music_track_like"
@@ -389,12 +389,12 @@ def _next_item_position(playlist_id: int):
 
 def _ensure_liked_playlist(u: User) -> MusicPlaylist:
     p = MusicPlaylist.query.filter_by(
-        owner_id=u.id, is_official=False, name=LIKED_PLAYLIST_NAME
+        owner_id=u.id, is_official=False, name=LOVED_TRACKS_PLAYLIST_NAME
     ).first()
     if p:
         return p
     p = MusicPlaylist(
-        name=LIKED_PLAYLIST_NAME,
+        name=LOVED_TRACKS_PLAYLIST_NAME,
         description="Songs you liked or listened to completely.",
         owner_id=u.id,
         is_official=False,
@@ -852,7 +852,7 @@ def music_unlike_track(tid):
         return jsonify({"error": "Unauthorized"}), 401
     MusicTrackLike.query.filter_by(user_id=u.id, track_id=tid).delete()
     p = MusicPlaylist.query.filter_by(
-        owner_id=u.id, is_official=False, name=LIKED_PLAYLIST_NAME
+        owner_id=u.id, is_official=False, name=LOVED_TRACKS_PLAYLIST_NAME
     ).first()
     if p:
         MusicPlaylistTrack.query.filter_by(playlist_id=p.id, track_id=tid).delete()
