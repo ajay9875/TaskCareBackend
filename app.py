@@ -229,7 +229,18 @@ MUSIC_URL_TTL = 3600
 MAX_USER_PLAYLISTS = 30
 MAX_PLAYLIST_TRACKS = 500
 MAX_PLAYLIST_CHILDREN = 50
+LIKED_PLAYLIST_NAME = "Liked Songs"
 
+class MusicTrackLike(db.Model):
+    __tablename__ = "music_track_like"
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False, index=True)
+    track_id = db.Column(db.Integer, db.ForeignKey("music_track.id"), nullable=False, index=True)
+    listened_all = db.Column(db.Boolean, nullable=False, default=False)
+    created_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    __table_args__ = (
+        db.UniqueConstraint("user_id", "track_id", name="uq_music_like"),
+    )
 
 class MusicTrack(db.Model):
     __tablename__ = "music_track"
@@ -308,8 +319,11 @@ _serializer = itsdangerous.URLSafeTimedSerializer(
 def _stream_token(filename: str) -> str:
     return _serializer.dumps({"f": filename})
 
-
 def _track_json(t: MusicTrack):
+    uid = session.get("user_id")
+    liked = False
+    if uid:
+        liked = bool(MusicTrackLike.query.filter_by(user_id=uid, track_id=t.id).first())
     token = _stream_token(t.file_name)
     return {
         "id": t.id,
@@ -319,8 +333,8 @@ def _track_json(t: MusicTrack):
         "genre": t.genre or "",
         "duration_seconds": t.duration_seconds,
         "url": f"/api/music/stream/{t.file_name}?t={token}",
+        "is_favorite": liked,
     }
-
 
 def _playlist_json(p: MusicPlaylist, count=None):
     if count is None:
@@ -364,6 +378,31 @@ def _next_item_position(playlist_id: int):
         .filter(MusicPlaylistItem.playlist_id == playlist_id).scalar()
     return (m if m is not None else -1) + 1
 
+def _ensure_liked_playlist(u: User) -> MusicPlaylist:
+    p = MusicPlaylist.query.filter_by(
+        owner_id=u.id, is_official=False, name=LIKED_PLAYLIST_NAME
+    ).first()
+    if p:
+        return p
+    p = MusicPlaylist(
+        name=LIKED_PLAYLIST_NAME,
+        description="Songs you liked or listened to completely.",
+        owner_id=u.id,
+        is_official=False,
+    )
+    db.session.add(p)
+    db.session.flush()
+    return p
+
+
+def _add_track_to_liked(u: User, track_id: int) -> None:
+    p = _ensure_liked_playlist(u)
+    if not MusicPlaylistTrack.query.filter_by(playlist_id=p.id, track_id=track_id).first():
+        db.session.add(MusicPlaylistTrack(
+            playlist_id=p.id,
+            track_id=track_id,
+            position=_next_track_position(p.id),
+        ))
 
 def _safe_base_name(filename: str) -> str:
     base = os.path.splitext(os.path.basename(filename))[0]
@@ -628,7 +667,6 @@ def music_get_playlist(pid):
         "playable_tracks": playable,
     })
 
-
 @app.route("/api/music/playlists", methods=["POST"])
 def music_create_playlist():
     u = _music_user()
@@ -777,6 +815,58 @@ def music_remove_from_playlist(pid, tid):
         return jsonify({"error": "Could not remove track"}), 500
     return jsonify({"status": "success"})
 
+@app.route("/api/music/tracks/<int:tid>/like", methods=["POST"])
+def music_like_track(tid):
+    u = _music_user()
+    if not u:
+        return jsonify({"error": "Unauthorized"}), 401
+    t = MusicTrack.query.get(tid)
+    if not t:
+        return jsonify({"error": "Track not found"}), 404
+
+    existing = MusicTrackLike.query.filter_by(user_id=u.id, track_id=tid).first()
+    if existing:
+        existing.listened_all = True
+    else:
+        db.session.add(MusicTrackLike(user_id=u.id, track_id=tid, listened_all=True))
+    _add_track_to_liked(u, tid)
+    db.session.commit()
+    return jsonify({"status": "success", "liked": True})
+
+
+@app.route("/api/music/tracks/<int:tid>/like", methods=["DELETE"])
+def music_unlike_track(tid):
+    u = _music_user()
+    if not u:
+        return jsonify({"error": "Unauthorized"}), 401
+    MusicTrackLike.query.filter_by(user_id=u.id, track_id=tid).delete()
+    p = MusicPlaylist.query.filter_by(
+        owner_id=u.id, is_official=False, name=LIKED_PLAYLIST_NAME
+    ).first()
+    if p:
+        MusicPlaylistTrack.query.filter_by(playlist_id=p.id, track_id=tid).delete()
+    db.session.commit()
+    return jsonify({"status": "success", "liked": False})
+
+
+@app.route("/api/music/tracks/<int:tid>/completed", methods=["POST"])
+def music_track_completed(tid):
+    """Called when a track finishes playing; auto-adds to Liked Songs."""
+    u = _music_user()
+    if not u:
+        return jsonify({"error": "Unauthorized"}), 401
+    t = MusicTrack.query.get(tid)
+    if not t:
+        return jsonify({"error": "Track not found"}), 404
+
+    existing = MusicTrackLike.query.filter_by(user_id=u.id, track_id=tid).first()
+    if not existing:
+        db.session.add(MusicTrackLike(user_id=u.id, track_id=tid, listened_all=True))
+    else:
+        existing.listened_all = True
+    _add_track_to_liked(u, tid)
+    db.session.commit()
+    return jsonify({"status": "success"})
 
 # ---------- child playlists inside a personal playlist ----------
 
