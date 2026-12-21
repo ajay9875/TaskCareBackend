@@ -219,6 +219,8 @@ class StepSyncEvent(db.Model):
 # 🎵 MUSIC (Backblaze B2) — tracks + official playlists + user playlists
 # =====================================================================
 import mimetypes
+import re
+from datetime import datetime
 
 MUSIC_PREFIX = "music/"
 MAX_MUSIC_BYTES = 40 * 1024 * 1024  # 40 MB
@@ -226,6 +228,7 @@ ALLOWED_AUDIO_EXTS = {"mp3", "m4a", "aac", "wav", "ogg"}
 MUSIC_URL_TTL = 3600
 MAX_USER_PLAYLISTS = 30
 MAX_PLAYLIST_TRACKS = 500
+MAX_PLAYLIST_CHILDREN = 50
 
 
 class MusicTrack(db.Model):
@@ -236,7 +239,7 @@ class MusicTrack(db.Model):
     album = db.Column(db.String(150), nullable=True)
     genre = db.Column(db.String(60), nullable=True)
     duration_seconds = db.Column(db.Integer, nullable=True)
-    file_name = db.Column(db.String(120), nullable=False)
+    file_name = db.Column(db.String(160), nullable=False)
     mime = db.Column(db.String(80), nullable=True)
     size = db.Column(db.Integer, nullable=True)
     uploaded_by = db.Column(db.Integer, db.ForeignKey("user.id"), nullable=False)
@@ -265,6 +268,22 @@ class MusicPlaylistTrack(db.Model):
     )
 
 
+class MusicPlaylistItem(db.Model):
+    """Unified ordering for parent playlists: child playlist references only."""
+    __tablename__ = "music_playlist_item"
+    id = db.Column(db.Integer, primary_key=True)
+    playlist_id = db.Column(db.Integer, db.ForeignKey("music_playlist.id"), nullable=False, index=True)
+    kind = db.Column(db.String(10), nullable=False)  # "playlist"
+    ref_id = db.Column(db.Integer, nullable=False)   # child playlist id
+    position = db.Column(db.Integer, nullable=False, default=0)
+    added_at = db.Column(db.DateTime, nullable=False, default=datetime.utcnow)
+    __table_args__ = (
+        db.UniqueConstraint("playlist_id", "kind", "ref_id", name="uq_pl_item"),
+    )
+
+
+# ---------- helpers ----------
+
 def _music_user():
     uid = session.get("user_id")
     if not uid:
@@ -285,8 +304,10 @@ _serializer = itsdangerous.URLSafeTimedSerializer(
     app.config["SECRET_KEY"], salt="music-stream"
 )
 
+
 def _stream_token(filename: str) -> str:
     return _serializer.dumps({"f": filename})
+
 
 def _track_json(t: MusicTrack):
     token = _stream_token(t.file_name)
@@ -324,13 +345,34 @@ def _can_view_playlist(p: MusicPlaylist, u: User):
     return bool(p.is_official or p.owner_id == u.id)
 
 
-def _next_position(playlist_id: int):
+def _can_delete_playlist(p: MusicPlaylist, u: User):
+    # Admin can delete any official playlist
+    # Owner can delete their own personal playlist
+    if p.is_official:
+        return bool(_is_admin(u))
+    return p.owner_id == u.id
+
+
+def _next_track_position(playlist_id: int):
     m = db.session.query(db.func.max(MusicPlaylistTrack.position)) \
         .filter(MusicPlaylistTrack.playlist_id == playlist_id).scalar()
     return (m if m is not None else -1) + 1
 
 
-# ---------- tracks (upload is admin-only) ----------
+def _next_item_position(playlist_id: int):
+    m = db.session.query(db.func.max(MusicPlaylistItem.position)) \
+        .filter(MusicPlaylistItem.playlist_id == playlist_id).scalar()
+    return (m if m is not None else -1) + 1
+
+
+def _safe_base_name(filename: str) -> str:
+    base = os.path.splitext(os.path.basename(filename))[0]
+    base = re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("._-")
+    return (base or "track")[:80]
+
+
+# ---------- tracks ----------
+
 @app.route("/api/music/tracks", methods=["GET"])
 def music_list_tracks():
     if not _music_user():
@@ -349,13 +391,6 @@ def music_list_tracks():
     rows = query.order_by(MusicTrack.created_at.desc()).limit(200).all()
     return jsonify({"status": "success", "tracks": [_track_json(t) for t in rows]})
 
-import re
-from datetime import datetime
-
-def _safe_base_name(filename: str) -> str:
-    base = os.path.splitext(os.path.basename(filename))[0]
-    base = re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("._-")
-    return (base or "track")[:80]
 
 @app.route("/api/music/tracks/upload", methods=["POST"])
 def music_upload_track():
@@ -367,10 +402,10 @@ def music_upload_track():
     if not f or not f.filename:
         return jsonify({"error": "Audio file is required"}), 400
 
-    title = (request.form.get("title") or "").strip()
-    artist = (request.form.get("artist") or "").strip()
-    album = (request.form.get("album") or "").strip()
-    genre = (request.form.get("genre") or "").strip()
+    title = (request.form.get("title") or "").strip()[:200]
+    artist = (request.form.get("artist") or "").strip()[:150]
+    album = (request.form.get("album") or "").strip()[:150]
+    genre = (request.form.get("genre") or "").strip()[:60]
     duration = request.form.get("duration")
     playlist_id = request.form.get("playlist_id")
 
@@ -391,7 +426,6 @@ def music_upload_track():
     stamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
     stored = f"{orig_base}_{stamp}.{ext}"
     key = MUSIC_PREFIX + stored
-
     ctype = f.mimetype or mimetypes.guess_type(stored)[0] or "audio/mpeg"
 
     try:
@@ -418,19 +452,21 @@ def music_upload_track():
         db.session.add(t)
         db.session.flush()
 
-        # Auto-add to the playlist when uploaded from inside a playlist
         added_to_playlist = False
         if playlist_id:
             try:
                 pid = int(playlist_id)
                 p = MusicPlaylist.query.get(pid)
                 if p and _can_edit_playlist(p, u):
-                    db.session.add(MusicPlaylistTrack(
-                        playlist_id=p.id,
-                        track_id=t.id,
-                        position=_next_position(p.id),
-                    ))
-                    added_to_playlist = True
+                    if not MusicPlaylistTrack.query.filter_by(
+                        playlist_id=p.id, track_id=t.id
+                    ).first():
+                        db.session.add(MusicPlaylistTrack(
+                            playlist_id=p.id,
+                            track_id=t.id,
+                            position=_next_track_position(p.id),
+                        ))
+                        added_to_playlist = True
             except (TypeError, ValueError):
                 pass
 
@@ -460,7 +496,7 @@ def music_stream(filename):
             try:
                 payload = _serializer.loads(token, max_age=MUSIC_URL_TTL)
                 if payload.get("f") == filename:
-                    uid = -1  # token is valid
+                    uid = -1
             except Exception:
                 uid = None
     if not uid:
@@ -487,6 +523,7 @@ def music_stream(filename):
         abort(404)
     return redirect(url, code=302)
 
+
 @app.route("/api/music/tracks/<int:track_id>", methods=["DELETE"])
 def music_delete_track(track_id):
     u = _music_admin()
@@ -502,12 +539,14 @@ def music_delete_track(track_id):
     except Exception:
         pass
     MusicPlaylistTrack.query.filter_by(track_id=t.id).delete()
+    MusicPlaylistItem.query.filter_by(kind="track", ref_id=t.id).delete()
     db.session.delete(t)
     db.session.commit()
     return jsonify({"status": "success"})
 
 
-# ---------- playlists (official + personal) ----------
+# ---------- playlists ----------
+
 @app.route("/api/music/playlists", methods=["GET"])
 def music_list_playlists():
     u = _music_user()
@@ -537,22 +576,56 @@ def music_get_playlist(pid):
     if not p or not _can_view_playlist(p, u):
         return jsonify({"error": "Playlist not found"}), 404
 
+    # tracks (direct membership)
     rows = (MusicPlaylistTrack.query.filter_by(playlist_id=p.id)
             .order_by(MusicPlaylistTrack.position.asc(), MusicPlaylistTrack.id.asc()).all())
     track_ids = [r.track_id for r in rows]
-    tracks = {t.id: t for t in MusicTrack.query.filter(MusicTrack.id.in_(track_ids)).all()}
+    tracks = {t.id: t for t in MusicTrack.query.filter(
+        MusicTrack.id.in_(track_ids)).all()} if track_ids else {}
 
-    out = []
+    tracks_out = []
     for r in rows:
         t = tracks.get(r.track_id)
         if t:
-            out.append(_track_json(t))
+            tracks_out.append(_track_json(t))
+
+    # child playlists
+    child_items = (MusicPlaylistItem.query
+                   .filter_by(playlist_id=p.id, kind="playlist")
+                   .order_by(MusicPlaylistItem.position.asc(), MusicPlaylistItem.id.asc())
+                   .all())
+    child_ids = [it.ref_id for it in child_items]
+    children_map = {c.id: c for c in MusicPlaylist.query.filter(
+        MusicPlaylist.id.in_(child_ids)).all()} if child_ids else {}
+
+    children_out = []
+    playable = list(tracks_out)
+    for it in child_items:
+        c = children_map.get(it.ref_id)
+        if not c:
+            continue
+        children_out.append(_playlist_json(c))
+
+        c_rows = (MusicPlaylistTrack.query.filter_by(playlist_id=c.id)
+                  .order_by(MusicPlaylistTrack.position.asc(), MusicPlaylistTrack.id.asc())
+                  .all())
+        c_ids = [r.track_id for r in c_rows]
+        if c_ids:
+            c_tracks = {t.id: t for t in MusicTrack.query.filter(
+                MusicTrack.id.in_(c_ids)).all()}
+            for r in c_rows:
+                t = c_tracks.get(r.track_id)
+                if t:
+                    playable.append(_track_json(t))
 
     return jsonify({
         "status": "success",
-        "playlist": _playlist_json(p, count=len(out)),
+        "playlist": _playlist_json(p, count=len(tracks_out)),
         "can_edit": _can_edit_playlist(p, u),
-        "tracks": out,
+        "can_delete": _can_delete_playlist(p, u),
+        "tracks": tracks_out,
+        "children": children_out,
+        "playable_tracks": playable,
     })
 
 
@@ -627,11 +700,13 @@ def music_delete_playlist(pid):
     p = MusicPlaylist.query.get(pid)
     if not p or not _can_view_playlist(p, u):
         return jsonify({"error": "Playlist not found"}), 404
-    if not _can_edit_playlist(p, u):
+    if not _can_delete_playlist(p, u):
         return jsonify({"error": "You can't delete this playlist"}), 403
 
     try:
         MusicPlaylistTrack.query.filter_by(playlist_id=p.id).delete()
+        MusicPlaylistItem.query.filter_by(playlist_id=p.id).delete()
+        MusicPlaylistItem.query.filter_by(kind="playlist", ref_id=p.id).delete()
         db.session.delete(p)
         db.session.commit()
     except Exception as e:
@@ -673,7 +748,7 @@ def music_add_to_playlist(pid):
 
     try:
         db.session.add(MusicPlaylistTrack(
-            playlist_id=p.id, track_id=tid, position=_next_position(p.id)))
+            playlist_id=p.id, track_id=tid, position=_next_track_position(p.id)))
         db.session.commit()
     except Exception as e:
         db.session.rollback()
@@ -700,6 +775,85 @@ def music_remove_from_playlist(pid, tid):
     except Exception:
         db.session.rollback()
         return jsonify({"error": "Could not remove track"}), 500
+    return jsonify({"status": "success"})
+
+
+# ---------- child playlists inside a personal playlist ----------
+
+@app.route("/api/music/playlists/<int:pid>/children", methods=["POST"])
+def music_add_child_playlist(pid):
+    u = _music_user()
+    if not u:
+        return jsonify({"error": "Unauthorized"}), 401
+
+    parent = MusicPlaylist.query.get(pid)
+    if not parent or not _can_view_playlist(parent, u):
+        return jsonify({"error": "Playlist not found"}), 404
+    if not _can_edit_playlist(parent, u):
+        return jsonify({"error": "You can't edit this playlist"}), 403
+    if parent.is_official:
+        return jsonify({"error": "Official playlists can't contain sub-playlists"}), 400
+
+    data = request.get_json(silent=True) or {}
+    try:
+        cid = int(data.get("child_id"))
+        if cid <= 0:
+            raise ValueError
+    except (TypeError, ValueError):
+        return jsonify({"error": "Invalid playlist"}), 400
+
+    if cid == pid:
+        return jsonify({"error": "A playlist can't contain itself"}), 400
+
+    child = MusicPlaylist.query.get(cid)
+    if not child:
+        return jsonify({"error": "Playlist not found"}), 404
+    if not child.is_official:
+        return jsonify({"error": "Only official playlists can be added"}), 400
+
+    if MusicPlaylistItem.query.filter_by(
+        playlist_id=pid, kind="playlist", ref_id=cid
+    ).first():
+        return jsonify({"status": "success", "already": True})
+
+    if MusicPlaylistItem.query.filter_by(
+        playlist_id=pid, kind="playlist"
+    ).count() >= MAX_PLAYLIST_CHILDREN:
+        return jsonify({"error": f"Up to {MAX_PLAYLIST_CHILDREN} playlists can be included"}), 400
+
+    try:
+        db.session.add(MusicPlaylistItem(
+            playlist_id=pid, kind="playlist", ref_id=cid,
+            position=_next_item_position(pid),
+        ))
+        db.session.commit()
+    except Exception as e:
+        db.session.rollback()
+        print(f"❌ add child playlist failed: {e}")
+        return jsonify({"error": "Could not add playlist"}), 500
+    return jsonify({"status": "success", "already": False}), 201
+
+
+@app.route("/api/music/playlists/<int:pid>/children/<int:cid>", methods=["DELETE"])
+def music_remove_child_playlist(pid, cid):
+    u = _music_user()
+    if not u:
+        return jsonify({"error": "Unauthorized"}), 401
+
+    parent = MusicPlaylist.query.get(pid)
+    if not parent or not _can_view_playlist(parent, u):
+        return jsonify({"error": "Playlist not found"}), 404
+    if not _can_edit_playlist(parent, u):
+        return jsonify({"error": "You can't edit this playlist"}), 403
+
+    try:
+        MusicPlaylistItem.query.filter_by(
+            playlist_id=pid, kind="playlist", ref_id=cid
+        ).delete()
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        return jsonify({"error": "Could not remove playlist"}), 500
     return jsonify({"status": "success"})
 
 # ======================
