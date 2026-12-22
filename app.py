@@ -626,7 +626,8 @@ def music_get_playlist(pid):
 
     # tracks (direct membership)
     rows = (MusicPlaylistTrack.query.filter_by(playlist_id=p.id)
-            .order_by(MusicPlaylistTrack.position.asc(), MusicPlaylistTrack.id.asc()).all())
+        .order_by(MusicPlaylistTrack.added_at.desc(), MusicPlaylistTrack.id.desc()).all())
+    
     track_ids = [r.track_id for r in rows]
     tracks = {t.id: t for t in MusicTrack.query.filter(
         MusicTrack.id.in_(track_ids)).all()} if track_ids else {}
@@ -639,9 +640,8 @@ def music_get_playlist(pid):
 
     # child playlists
     child_items = (MusicPlaylistItem.query
-                   .filter_by(playlist_id=p.id, kind="playlist")
-                   .order_by(MusicPlaylistItem.position.asc(), MusicPlaylistItem.id.asc())
-                   .all())
+                .filter_by(playlist_id=p.id, kind="playlist")
+                .order_by(MusicPlaylistItem.added_at.desc(), MusicPlaylistItem.id.desc()).all())
     child_ids = [it.ref_id for it in child_items]
     children_map = {c.id: c for c in MusicPlaylist.query.filter(
         MusicPlaylist.id.in_(child_ids)).all()} if child_ids else {}
@@ -860,9 +860,10 @@ def music_unlike_track(tid):
     return jsonify({"status": "success", "liked": False})
 
 
+from datetime import datetime, timedelta
+
 @app.route("/api/music/tracks/<int:tid>/completed", methods=["POST"])
 def music_track_completed(tid):
-    """Called when a track finishes playing; auto-adds to Liked Songs."""
     u = _music_user()
     if not u:
         return jsonify({"error": "Unauthorized"}), 401
@@ -870,12 +871,71 @@ def music_track_completed(tid):
     if not t:
         return jsonify({"error": "Track not found"}), 404
 
+    # Mark as listened
     existing = MusicTrackLike.query.filter_by(user_id=u.id, track_id=tid).first()
     if not existing:
         db.session.add(MusicTrackLike(user_id=u.id, track_id=tid, listened_all=True))
     else:
         existing.listened_all = True
-    _add_track_to_liked(u, tid)
+
+    loved = _ensure_liked_playlist(u)
+    added_as_child = False
+
+    # Check official playlists containing this track
+    playlists_with_track = (
+        db.session.query(MusicPlaylist)
+        .join(MusicPlaylistTrack, MusicPlaylistTrack.playlist_id == MusicPlaylist.id)
+        .filter(
+            MusicPlaylist.is_official == True,
+            MusicPlaylistTrack.track_id == tid,
+        )
+        .all()
+    )
+
+    for pl in playlists_with_track:
+        total = MusicPlaylistTrack.query.filter_by(playlist_id=pl.id).count()
+        if total == 0:
+            continue
+
+        completed = (
+            db.session.query(MusicPlaylistTrack.track_id)
+            .join(MusicTrackLike, MusicTrackLike.track_id == MusicPlaylistTrack.track_id)
+            .filter(
+                MusicPlaylistTrack.playlist_id == pl.id,
+                MusicTrackLike.user_id == u.id,
+                MusicTrackLike.listened_all == True,
+            )
+            .count()
+        )
+
+        if completed / total >= 0.5:
+            # Ensure the playlist is a child of Loved Tracks
+            exists_child = MusicPlaylistItem.query.filter_by(
+                playlist_id=loved.id, kind="playlist", ref_id=pl.id
+            ).first()
+            if not exists_child:
+                db.session.add(MusicPlaylistItem(
+                    playlist_id=loved.id,
+                    kind="playlist",
+                    ref_id=pl.id,
+                    position=_next_item_position(loved.id),
+                ))
+            added_as_child = True
+
+            # Remove any individual tracks from Loved Tracks that belong to this playlist
+            pl_track_ids = [
+                r.track_id for r in
+                MusicPlaylistTrack.query.filter_by(playlist_id=pl.id).all()
+            ]
+            if pl_track_ids:
+                MusicPlaylistTrack.query.filter(
+                    MusicPlaylistTrack.playlist_id == loved.id,
+                    MusicPlaylistTrack.track_id.in_(pl_track_ids),
+                ).delete(synchronize_session=False)
+
+    if not added_as_child:
+        _add_track_to_liked(u, tid)
+
     db.session.commit()
     return jsonify({"status": "success"})
 
