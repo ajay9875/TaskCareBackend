@@ -419,7 +419,7 @@ def _add_track_to_liked(u: User, track_id: int) -> None:
 def _safe_base_name(filename: str) -> str:
     base = os.path.splitext(os.path.basename(filename))[0]
     base = re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("._-")
-    return (base or "track")[:80]
+    return (base or "track")[:100]
 
 # ---------- tracks ----------
 
@@ -453,7 +453,7 @@ from flask import request, jsonify
 # helpers
 # ---------------------------------------------------------------
 
-_STAMP_RE = re.compile(r"_\d{8}_\d{6}$")
+_STAMP_RE = re.compile(r"_\d{8}_\d{6}(?:_\d{6})?$")
 
 def _strip_stamp(filename: str) -> str:
     """'song_20241223_101500.mp3' -> 'song.mp3' (lowercased)."""
@@ -569,7 +569,7 @@ def music_upload_track():
     if not data:
         return jsonify({"error": "File is empty"}), 400
     if len(data) > MAX_MUSIC_BYTES:
-        return jsonify({"error": "File too large (max 40 MB)"}), 413
+        return jsonify({"error": "File too large (max 80 MB)"}), 413
 
     # --- default title ---
     if not title:
@@ -622,8 +622,8 @@ def music_upload_track():
             # Re-check inside the transaction: closes the race between the
             # pre-upload check and the commit.
             already = (
-                MusicPlaylistTrack.query
-                .join(MusicTrack, MusicTrack.id == MusicPlaylistTrack.track_id)
+                MusicTrack.query
+                .join(MusicPlaylistTrack, MusicPlaylistTrack.track_id == MusicTrack.id)
                 .filter(MusicPlaylistTrack.playlist_id == playlist.id)
                 .all()
             )
