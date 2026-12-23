@@ -578,7 +578,7 @@ def music_upload_track():
     # --- stored name (microseconds to avoid same-second collision) ---
     orig_base = _safe_base_name(f.filename)
     if len(orig_base) > 60:
-        orig_base = orig_base[:60]
+        orig_base = orig_base[:100]
     stamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S_%f")
     stored = f"{orig_base}_{stamp}.{ext}"
     key = MUSIC_PREFIX + stored
