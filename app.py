@@ -223,10 +223,10 @@ import re
 from datetime import datetime
 
 MUSIC_PREFIX = "music/"
-MAX_MUSIC_BYTES = 80 * 1024 * 1024  # 80 MB
+MAX_MUSIC_BYTES = 50 * 1024 * 1024  # 50 MB
 ALLOWED_AUDIO_EXTS = {
     "mp3", "m4a", "aac", "wav", "ogg",
-    "flac", "opus", "webm",
+    "flac", "opus", "webm", "au",
 }
 MUSIC_URL_TTL = 3600
 MAX_USER_PLAYLISTS = 30
@@ -416,10 +416,11 @@ def _add_track_to_liked(u: User, track_id: int) -> None:
             position=_next_track_position(p.id),
         ))
 
+# Make _safe_base_name produce a deterministic, consistent base:
 def _safe_base_name(filename: str) -> str:
     base = os.path.splitext(os.path.basename(filename))[0]
     base = re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("._-")
-    return (base or "track")[:100]
+    return base[:90]  # Leave room for stamp + ext within file_name String(160)
 
 # ---------- tracks ----------
 
@@ -489,8 +490,11 @@ def _playlist_has_base(playlist_id: int, incoming_base: str):
         .filter(MusicTrack.file_name.ilike(like))
         .all()
     )
+
     for t in candidates:
+        print(f"[DEDUPE] incoming_base={incoming_base!r}", flush=True)
         if _strip_stamp(t.file_name) == incoming_base:
+            print(f"[DEDUPE] existing={_strip_stamp(t.file_name)!r} raw={t.file_name!r}", flush=True)
             return t
     return None
 
@@ -569,7 +573,7 @@ def music_upload_track():
     if not data:
         return jsonify({"error": "File is empty"}), 400
     if len(data) > MAX_MUSIC_BYTES:
-        return jsonify({"error": "File too large (max 80 MB)"}), 413
+        return jsonify({"error": "File too large (max 50 MB)"}), 413
 
     # --- default title ---
     if not title:
@@ -577,8 +581,7 @@ def music_upload_track():
 
     # --- stored name (microseconds to avoid same-second collision) ---
     orig_base = _safe_base_name(f.filename)
-    if len(orig_base) > 60:
-        orig_base = orig_base[:100]
+    # No further truncation needed; _safe_base_name already caps at 90.
     stamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S_%f")
     stored = f"{orig_base}_{stamp}.{ext}"
     key = MUSIC_PREFIX + stored
