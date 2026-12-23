@@ -228,7 +228,7 @@ ALLOWED_AUDIO_EXTS = {
     "mp3", "m4a", "aac", "wav", "ogg",
     "flac", "opus", "webm", "au",
 }
-MUSIC_URL_TTL = 3600
+MUSIC_URL_TTL = 7 * 24 * 3600
 MAX_USER_PLAYLISTS = 30
 MAX_PLAYLIST_TRACKS = 500
 MAX_PLAYLIST_CHILDREN = 50
