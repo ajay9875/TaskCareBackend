@@ -223,8 +223,11 @@ import re
 from datetime import datetime
 
 MUSIC_PREFIX = "music/"
-MAX_MUSIC_BYTES = 40 * 1024 * 1024  # 40 MB
-ALLOWED_AUDIO_EXTS = {"mp3", "m4a", "aac", "wav", "ogg"}
+MAX_MUSIC_BYTES = 80 * 1024 * 1024  # 80 MB
+ALLOWED_AUDIO_EXTS = {
+    "mp3", "m4a", "aac", "wav", "ogg",
+    "flac", "opus", "webm",
+}
 MUSIC_URL_TTL = 3600
 MAX_USER_PLAYLISTS = 30
 MAX_PLAYLIST_TRACKS = 500
@@ -418,7 +421,6 @@ def _safe_base_name(filename: str) -> str:
     base = re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("._-")
     return (base or "track")[:80]
 
-
 # ---------- tracks ----------
 
 @app.route("/api/music/tracks", methods=["GET"])
@@ -520,8 +522,9 @@ def music_upload_track():
     # --- extension ---
     ext = os.path.splitext(f.filename)[1].lower().lstrip(".")
     if ext not in ALLOWED_AUDIO_EXTS:
-        return jsonify({"error": "Only MP3, M4A, AAC, WAV or OGG allowed"}), 400
-
+        allowed = ", ".join(sorted(e.upper() for e in ALLOWED_AUDIO_EXTS))
+        return jsonify({"error": f"Only {allowed} allowed"}), 400
+    
     # --- parse playlist_id strictly ---
     pid = None
     if playlist_id_raw is not None and str(playlist_id_raw).strip() != "":
@@ -574,6 +577,8 @@ def music_upload_track():
 
     # --- stored name (microseconds to avoid same-second collision) ---
     orig_base = _safe_base_name(f.filename)
+    if len(orig_base) > 60:
+        orig_base = orig_base[:60]
     stamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S_%f")
     stored = f"{orig_base}_{stamp}.{ext}"
     key = MUSIC_PREFIX + stored
@@ -657,8 +662,8 @@ def music_upload_track():
             s3.delete_object(Bucket=B2_BUCKET, Key=key)
         except Exception:
             pass
-        print(f"❌ music save failed: {e}")
-        return jsonify({"error": "Could not save track"}), 500
+        print(f"❌ music save failed: {e!r}")
+        return jsonify({"error": f"Could not save track ({type(e).__name__})"}), 500
 
     return jsonify({
         "status": "success",
