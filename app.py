@@ -439,84 +439,216 @@ def music_list_tracks():
     rows = query.order_by(MusicTrack.created_at.desc()).limit(200).all()
     return jsonify({"status": "success", "tracks": [_track_json(t) for t in rows]})
 
+import os
+import io
+import re
+import mimetypes
+from datetime import datetime
+
+from flask import request, jsonify
+
+# ---------------------------------------------------------------
+# helpers
+# ---------------------------------------------------------------
+
+_STAMP_RE = re.compile(r"_\d{8}_\d{6}$")
+
+def _strip_stamp(filename: str) -> str:
+    """'song_20241223_101500.mp3' -> 'song.mp3' (lowercased)."""
+    if not filename:
+        return ""
+    base, ext = os.path.splitext(filename)
+    base = _STAMP_RE.sub("", base)
+    return (base + ext).strip().lower()
+
+def _incoming_base(filename: str) -> str:
+    """Normalized base name for the incoming upload."""
+    try:
+        safe = _safe_base_name(filename)
+    except Exception:
+        safe = filename or ""
+    return _strip_stamp(safe)
+
+def _playlist_has_base(playlist_id: int, incoming_base: str):
+    """
+    Return the existing MusicTrack whose stored file_name (stamp stripped)
+    matches incoming_base, or None. Uses a SQL-side LIKE prefilter so we
+    don't pull the whole playlist into Python.
+    """
+    # Prefilter: strip the extension from incoming_base, match the stem
+    # with LIKE, then verify in Python (LIKE is not exact for the stamp).
+    stem, _ext = os.path.splitext(incoming_base)
+    like = f"{stem}%" if stem else "%"
+
+    candidates = (
+        MusicTrack.query
+        .join(MusicPlaylistTrack, MusicPlaylistTrack.track_id == MusicTrack.id)
+        .filter(MusicPlaylistTrack.playlist_id == playlist_id)
+        .filter(MusicTrack.file_name.ilike(like))
+        .all()
+    )
+    for t in candidates:
+        if _strip_stamp(t.file_name) == incoming_base:
+            return t
+    return None
+
+
+# ---------------------------------------------------------------
+# route
+# ---------------------------------------------------------------
 
 @app.route("/api/music/tracks/upload", methods=["POST"])
 def music_upload_track():
+    # --- auth ---
     u = _music_admin()
     if not u:
         return jsonify({"error": "Admin access required"}), 403
 
+    # --- file presence ---
     f = request.files.get("file")
     if not f or not f.filename:
         return jsonify({"error": "Audio file is required"}), 400
 
+    # --- form fields ---
     title = (request.form.get("title") or "").strip()[:200]
     artist = (request.form.get("artist") or "").strip()[:150]
     album = (request.form.get("album") or "").strip()[:150]
     genre = (request.form.get("genre") or "").strip()[:60]
-    duration = request.form.get("duration")
-    playlist_id = request.form.get("playlist_id")
+    duration_raw = request.form.get("duration")
+    playlist_id_raw = request.form.get("playlist_id")
 
+    # --- extension ---
     ext = os.path.splitext(f.filename)[1].lower().lstrip(".")
     if ext not in ALLOWED_AUDIO_EXTS:
         return jsonify({"error": "Only MP3, M4A, AAC, WAV or OGG allowed"}), 400
 
-    data = f.read(MAX_MUSIC_BYTES + 1)
+    # --- parse playlist_id strictly ---
+    pid = None
+    if playlist_id_raw is not None and str(playlist_id_raw).strip() != "":
+        try:
+            pid = int(playlist_id_raw)
+        except (TypeError, ValueError):
+            return jsonify({"error": "Invalid playlist_id"}), 400
+        p = MusicPlaylist.query.get(pid)
+        if not p:
+            return jsonify({"error": "Playlist not found"}), 404
+        if not _can_edit_playlist(p, u):
+            return jsonify({"error": "You cannot edit this playlist"}), 403
+        playlist = p
+    else:
+        playlist = None
+
+    # --- dedupe (before reading the body / hitting S3) ---
+    incoming_base = _incoming_base(f.filename)
+    if pid is not None:
+        try:
+            existing = _playlist_has_base(pid, incoming_base)
+        except Exception as e:
+            print(f"❌ dedupe lookup failed: {e}")
+            existing = None  # fail open: proceed with upload
+
+        if existing:
+            return jsonify({
+                "status": "skipped",
+                "skipped": True,
+                "reason": "already_in_playlist",
+                "track": _track_json(existing),
+                "added_to_playlist": False,
+            }), 200
+
+    # --- read & size-check ---
+    try:
+        data = f.read(MAX_MUSIC_BYTES + 1)
+    except Exception as e:
+        print(f"❌ read failed: {e}")
+        return jsonify({"error": "Could not read file"}), 400
+
     if not data:
         return jsonify({"error": "File is empty"}), 400
     if len(data) > MAX_MUSIC_BYTES:
         return jsonify({"error": "File too large (max 40 MB)"}), 413
 
+    # --- default title ---
     if not title:
         title = os.path.splitext(f.filename)[0][:200]
 
+    # --- stored name (microseconds to avoid same-second collision) ---
     orig_base = _safe_base_name(f.filename)
-    stamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+    stamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S_%f")
     stored = f"{orig_base}_{stamp}.{ext}"
     key = MUSIC_PREFIX + stored
     ctype = f.mimetype or mimetypes.guess_type(stored)[0] or "audio/mpeg"
 
+    # --- upload to B2 ---
     try:
-        s3.upload_fileobj(io.BytesIO(data), B2_BUCKET, key,
-                          ExtraArgs={"ContentType": ctype})
+        s3.upload_fileobj(
+            io.BytesIO(data), B2_BUCKET, key,
+            ExtraArgs={"ContentType": ctype},
+        )
     except Exception as e:
         print(f"❌ music upload failed: {e}")
         return jsonify({"error": "Upload failed. Please try again."}), 502
 
+    # --- DB insert (with S3 rollback on failure) ---
     try:
         dur = None
-        if duration:
+        if duration_raw:
             try:
-                dur = int(float(duration))
+                dur = int(float(duration_raw))
             except (TypeError, ValueError):
                 dur = None
 
         t = MusicTrack(
-            title=title, artist=artist or None, album=album or None,
-            genre=genre or None, duration_seconds=dur,
-            file_name=stored, mime=ctype, size=len(data),
+            title=title,
+            artist=artist or None,
+            album=album or None,
+            genre=genre or None,
+            duration_seconds=dur,
+            file_name=stored,
+            mime=ctype,
+            size=len(data),
             uploaded_by=u.id,
         )
         db.session.add(t)
         db.session.flush()
 
         added_to_playlist = False
-        if playlist_id:
-            try:
-                pid = int(playlist_id)
-                p = MusicPlaylist.query.get(pid)
-                if p and _can_edit_playlist(p, u):
-                    if not MusicPlaylistTrack.query.filter_by(
-                        playlist_id=p.id, track_id=t.id
-                    ).first():
-                        db.session.add(MusicPlaylistTrack(
-                            playlist_id=p.id,
-                            track_id=t.id,
-                            position=_next_track_position(p.id),
-                        ))
-                        added_to_playlist = True
-            except (TypeError, ValueError):
-                pass
+        if playlist is not None:
+            # Re-check inside the transaction: closes the race between the
+            # pre-upload check and the commit.
+            already = (
+                MusicPlaylistTrack.query
+                .join(MusicTrack, MusicTrack.id == MusicPlaylistTrack.track_id)
+                .filter(MusicPlaylistTrack.playlist_id == playlist.id)
+                .all()
+            )
+            dup = next(
+                (x for x in already
+                 if _strip_stamp(x.file_name) == incoming_base),
+                None,
+            )
+            if dup:
+                # Another worker won the race. Roll back this insert,
+                # delete the S3 object, and return "skipped".
+                db.session.rollback()
+                try:
+                    s3.delete_object(Bucket=B2_BUCKET, Key=key)
+                except Exception:
+                    pass
+                return jsonify({
+                    "status": "skipped",
+                    "skipped": True,
+                    "reason": "already_in_playlist",
+                    "track": _track_json(dup),
+                    "added_to_playlist": False,
+                }), 200
+
+            db.session.add(MusicPlaylistTrack(
+                playlist_id=playlist.id,
+                track_id=t.id,
+                position=_next_track_position(playlist.id),
+            ))
+            added_to_playlist = True
 
         db.session.commit()
     except Exception as e:
@@ -534,6 +666,16 @@ def music_upload_track():
         "added_to_playlist": added_to_playlist,
     }), 201
 
+
+# ---------------------------------------------------------------
+# Werkzeug 413 -> JSON (register once, app-wide)
+# ---------------------------------------------------------------
+
+from werkzeug.exceptions import RequestEntityTooLarge
+
+@app.errorhandler(RequestEntityTooLarge)
+def _handle_413(_e):
+    return jsonify({"error": "File too large"}), 413
 
 @app.route("/api/music/stream/<path:filename>", methods=["GET"])
 def music_stream(filename):
@@ -4373,7 +4515,7 @@ def delete_avatar():
     return jsonify({"status": "success", "avatar_url": None, "avatar_key": None}), 200
 
 # ======================
-# STORIES (24h)
+# STORY STARTS
 # ======================
 STORY_PREFIX = 'stories/'
 STORY_TTL = timedelta(hours=24)
@@ -4969,6 +5111,10 @@ def delete_story(story_id):
         return jsonify({"error": "Delete failed"}), 500
     _remove_story_file(name)
     return jsonify({"status": "success"}), 200
+
+#==========================================
+# STORY ENDS
+#==========================================
 
 # Fetch user profile data
 @app.route('/api/profile', methods=['GET'])
