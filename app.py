@@ -990,7 +990,22 @@ def music_like_track(tid):
         existing.listened_all = True
     else:
         db.session.add(MusicTrackLike(user_id=u.id, track_id=tid, listened_all=True))
-    _add_track_to_liked(u, tid)
+
+    # Ensure it's in Loved Tracks and bump its added_at so it sorts to the top
+    loved = _ensure_liked_playlist(u)
+    row = MusicPlaylistTrack.query.filter_by(
+        playlist_id=loved.id, track_id=tid
+    ).first()
+    if row:
+        row.added_at = datetime.utcnow()
+    else:
+        db.session.add(MusicPlaylistTrack(
+            playlist_id=loved.id,
+            track_id=tid,
+            position=_next_track_position(loved.id),
+            added_at=datetime.utcnow(),
+        ))
+
     db.session.commit()
     return jsonify({"status": "success", "liked": True})
 
@@ -1031,7 +1046,7 @@ def music_track_completed(tid):
     loved = _ensure_liked_playlist(u)
     added_as_child = False
 
-    # Check official playlists containing this track
+    # Official playlists containing this track
     playlists_with_track = (
         db.session.query(MusicPlaylist)
         .join(MusicPlaylistTrack, MusicPlaylistTrack.playlist_id == MusicPlaylist.id)
@@ -1059,16 +1074,19 @@ def music_track_completed(tid):
         )
 
         if completed / total >= 0.5:
-            # Ensure the playlist is a child of Loved Tracks
             exists_child = MusicPlaylistItem.query.filter_by(
                 playlist_id=loved.id, kind="playlist", ref_id=pl.id
             ).first()
-            if not exists_child:
+            if exists_child:
+                # Bump so the most-recently-completed playlist comes to the top
+                exists_child.added_at = datetime.utcnow()
+            else:
                 db.session.add(MusicPlaylistItem(
                     playlist_id=loved.id,
                     kind="playlist",
                     ref_id=pl.id,
                     position=_next_item_position(loved.id),
+                    added_at=datetime.utcnow(),
                 ))
             added_as_child = True
 
@@ -1083,8 +1101,15 @@ def music_track_completed(tid):
                     MusicPlaylistTrack.track_id.in_(pl_track_ids),
                 ).delete(synchronize_session=False)
 
+    # If no child playlist was added, bump the individual track to top
     if not added_as_child:
-        _add_track_to_liked(u, tid)
+        row = MusicPlaylistTrack.query.filter_by(
+            playlist_id=loved.id, track_id=tid
+        ).first()
+        if row:
+            row.added_at = datetime.utcnow()
+        else:
+            _add_track_to_liked(u, tid)
 
     db.session.commit()
     return jsonify({"status": "success"})
