@@ -805,8 +805,9 @@ def music_get_playlist(pid):
         children_out.append(_playlist_json(c))
 
         c_rows = (MusicPlaylistTrack.query.filter_by(playlist_id=c.id)
-                  .order_by(MusicPlaylistTrack.position.asc(), MusicPlaylistTrack.id.asc())
-                  .all())
+                .order_by(MusicPlaylistTrack.added_at.desc(), MusicPlaylistTrack.id.desc())
+                .all())
+        
         c_ids = [r.track_id for r in c_rows]
         if c_ids:
             c_tracks = {t.id: t for t in MusicTrack.query.filter(
@@ -992,8 +993,9 @@ def music_like_track(tid):
         db.session.add(MusicTrackLike(user_id=u.id, track_id=tid, listened_all=True))
 
     loved = _ensure_liked_playlist(u)
+    now = datetime.utcnow()
 
-    # 1) Bump any child playlist of Loved Tracks that contains this track
+    # 1) Find any child playlist of Loved Tracks that contains this track.
     child_playlists = (
         db.session.query(MusicPlaylist)
         .join(MusicPlaylistTrack, MusicPlaylistTrack.playlist_id == MusicPlaylist.id)
@@ -1006,26 +1008,37 @@ def music_like_track(tid):
         )
         .all()
     )
-    for pl in child_playlists:
-        item = MusicPlaylistItem.query.filter_by(
-            playlist_id=loved.id, kind="playlist", ref_id=pl.id
-        ).first()
-        if item:
-            item.added_at = datetime.utcnow()
 
-    # 2) Only add/bump the direct track if it's not already inside a child playlist
-    if not child_playlists:
+    if child_playlists:
+        # The track is represented by its child playlist — bump the child's
+        # added_at (so the card moves to top of children), AND bump the
+        # track's own row inside each such child (so it moves to top inside
+        # that child's expansion). Do NOT add a duplicate direct row.
+        for pl in child_playlists:
+            item = MusicPlaylistItem.query.filter_by(
+                playlist_id=loved.id, kind="playlist", ref_id=pl.id
+            ).first()
+            if item:
+                item.added_at = now
+
+            row_in_child = MusicPlaylistTrack.query.filter_by(
+                playlist_id=pl.id, track_id=tid
+            ).first()
+            if row_in_child:
+                row_in_child.added_at = now
+    else:
+        # Not in any child of Loved Tracks — bump (or add) the direct row.
         row = MusicPlaylistTrack.query.filter_by(
             playlist_id=loved.id, track_id=tid
         ).first()
         if row:
-            row.added_at = datetime.utcnow()
+            row.added_at = now
         else:
             db.session.add(MusicPlaylistTrack(
                 playlist_id=loved.id,
                 track_id=tid,
                 position=_next_track_position(loved.id),
-                added_at=datetime.utcnow(),
+                added_at=now,
             ))
 
     db.session.commit()
@@ -1065,11 +1078,13 @@ def music_track_completed(tid):
         existing.listened_all = True
 
     loved = _ensure_liked_playlist(u)
+    now = datetime.utcnow()
     added_as_child = False
 
-    # 0) Bump any child playlist of Loved Tracks that already contains this track
-    #    (this is the "activity bump" — the user just completed a track in it).
-    existing_children_with_track = (
+    # 0) Bump any existing child playlist of Loved Tracks that contains this
+    #    track — the "activity bump" so a just-played track's child playlist
+    #    moves to the top of the children section, even if 50% wasn't met.
+    existing_children = (
         db.session.query(MusicPlaylistItem, MusicPlaylistTrack)
         .join(MusicPlaylistTrack,
               MusicPlaylistTrack.playlist_id == MusicPlaylistItem.ref_id)
@@ -1080,10 +1095,11 @@ def music_track_completed(tid):
         )
         .all()
     )
-    for item, _ in existing_children_with_track:
-        item.added_at = datetime.utcnow()
+    for item, track_row in existing_children:
+        item.added_at = now
+        track_row.added_at = now   # bump the track's row inside the child too
 
-    # 1) 50% check for official playlists containing this track
+    # 1) 50% threshold check for official playlists containing this track
     playlists_with_track = (
         db.session.query(MusicPlaylist)
         .join(MusicPlaylistTrack, MusicPlaylistTrack.playlist_id == MusicPlaylist.id)
@@ -1115,17 +1131,26 @@ def music_track_completed(tid):
                 playlist_id=loved.id, kind="playlist", ref_id=pl.id
             ).first()
             if exists_child:
-                exists_child.added_at = datetime.utcnow()
+                exists_child.added_at = now
             else:
                 db.session.add(MusicPlaylistItem(
                     playlist_id=loved.id,
                     kind="playlist",
                     ref_id=pl.id,
                     position=_next_item_position(loved.id),
-                    added_at=datetime.utcnow(),
+                    added_at=now,
                 ))
             added_as_child = True
 
+            # Also bump the track's own row inside this child playlist
+            row_in_child = MusicPlaylistTrack.query.filter_by(
+                playlist_id=pl.id, track_id=tid
+            ).first()
+            if row_in_child:
+                row_in_child.added_at = now
+
+            # Remove any individual tracks of this playlist from Loved Tracks
+            # so we don't duplicate — the child playlist represents them now.
             pl_track_ids = [
                 r.track_id for r in
                 MusicPlaylistTrack.query.filter_by(playlist_id=pl.id).all()
@@ -1136,13 +1161,14 @@ def music_track_completed(tid):
                     MusicPlaylistTrack.track_id.in_(pl_track_ids),
                 ).delete(synchronize_session=False)
 
-    # 2) If no child was added, bump or add the direct track
-    if not added_as_child:
+    # 2) If no child was added / no existing child covered this track, the
+    #    track gets a direct entry in Loved Tracks (bumped to top).
+    if not added_as_child and not existing_children:
         row = MusicPlaylistTrack.query.filter_by(
             playlist_id=loved.id, track_id=tid
         ).first()
         if row:
-            row.added_at = datetime.utcnow()
+            row.added_at = now
         else:
             _add_track_to_liked(u, tid)
 
